@@ -9,7 +9,6 @@ const EXPECTED: &[&str] = &[
     "wireless-test.bat",
     "open-logs.bat",
     "proxy-check.bat",
-    "clash-campus-dns.ps1",
     "说明.txt",
 ];
 
@@ -90,20 +89,13 @@ fn home_and_campus_mode_toggle_tray_autostart() {
     );
 }
 
-/// 回家/回校模式要同时切换 Clash 的校园 DNS 策略（家里校园 DNS 不可达，policy 串行查询
-/// 会白等 5s；2026-09-25 实测）。真正的切换逻辑在 payload 的 clash-campus-dns.ps1。
 #[test]
-fn home_and_campus_mode_toggle_clash_campus_dns() {
-    let home = fs::read_to_string(payload_dir().join("home.bat")).unwrap();
-    let campus = fs::read_to_string(payload_dir().join("campus.bat")).unwrap();
-    assert!(
-        home.contains("clash-campus-dns.ps1\" off"),
-        "home.bat must disable the Clash campus-DNS block"
-    );
-    assert!(
-        campus.contains("clash-campus-dns.ps1\" on"),
-        "campus.bat must re-enable the Clash campus-DNS block"
-    );
+fn public_modes_ignore_even_a_leftover_personal_dns_script() {
+    for mode in ["home", "campus"] {
+        let script = fs::read_to_string(payload_dir().join(format!("{mode}.bat"))).unwrap();
+        assert!(!script.to_ascii_lowercase().contains("clash"));
+        assert!(script.contains("--no-pause"));
+    }
 }
 
 /// 提权脚本（campus.bat）拉起托盘必须经 explorer 去提权：直接 start 会把托盘

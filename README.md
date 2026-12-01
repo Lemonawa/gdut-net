@@ -28,6 +28,8 @@ Once started, the service dials automatically; drops are redialed with exponenti
 
 `gdut-net.exe` itself stays portable (copy it anywhere, it runs without network access), but `gdut-net-setup.exe` installs the program and the service under `C:\Program Files\gdut-net\`.
 
+The Start Menu entries **回家模式** and **回校模式** switch the gdut-net service and tray between home and campus use. Starting with v0.4.3, users who previously relied on these entries to toggle Clash Verge campus DNS should manage that policy separately. Upgrading preserves the current Verge profile.
+
 ### Repair / change password
 
 Re-run `C:\Program Files\gdut-net\gdut-net-setup.exe`; the maintenance page keeps the existing DPAPI password by default or takes a new one. Start Menu → **GDUT Net** opens the daily window, which has the same **修改账号密码** entry; `gdut-net-setup.exe --repair` opens the maintenance page directly.
