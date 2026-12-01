@@ -22,7 +22,8 @@ jobs:
       - run: cargo build --release
       - run: ./target/release/gdut-net-pack.exe --setup target/release/gdut-net-setup.exe --file target/release/gdut-net.exe --payload-dir packaging/payload --out gdut-net-setup.exe
         shell: pwsh
-      - uses: softprops/action-gh-release@v3.0.4
+      - uses: softprops/action-gh-release@v3.0.5
         with:
           files: gdut-net-setup.exe
+          body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) && format('docs/releases/{0}.md', github.ref_name) || '' }}
           generate_release_notes: true

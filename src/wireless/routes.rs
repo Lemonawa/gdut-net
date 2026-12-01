@@ -77,7 +77,7 @@ fn set_metric(ifindex: u32, metric: u32) -> Result<()> {
     // 已知坑：IPv4 Set 前必须 SitePrefixLength=0（MSDN 明示）。
     row.SitePrefixLength = 0;
     row.Metric = metric;
-    row.UseAutomaticMetric = false;
+    row.UseAutomaticMetric = 0;
     let err = unsafe { SetIpInterfaceEntry(&mut row) };
     if err != ERROR_SUCCESS {
         return Err(anyhow!("SetIpInterfaceEntry({ifindex}) failed: {}", err.0));
@@ -141,7 +141,7 @@ impl RouteGuard {
                 log::warn!("RouteGuard: read metric of if{ifindex} failed, skip suppression");
                 return;
             }
-            self.saved_metric = Some((ifindex, row.Metric, row.UseAutomaticMetric));
+            self.saved_metric = Some((ifindex, row.Metric, row.UseAutomaticMetric != 0));
         }
         if let Err(e) = set_metric(ifindex, target) {
             log::warn!("RouteGuard suppress metric if{ifindex} -> {target} failed: {e:#}");
@@ -170,7 +170,7 @@ impl RouteGuard {
                 read.0
             );
             row.SitePrefixLength = 0;
-            row.UseAutomaticMetric = true;
+            row.UseAutomaticMetric = 1;
             let write = unsafe { SetIpInterfaceEntry(&mut row) };
             anyhow::ensure!(
                 write == ERROR_SUCCESS,

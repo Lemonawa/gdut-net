@@ -1,6 +1,6 @@
 [package]
 name = "gdut-net"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 license = "WTFPL"
 
@@ -21,8 +21,7 @@ toml = "1.1"
 thiserror = "2.0"
 anyhow = "1.0"
 log = "0.4"
-flexi_logger = "0.31"
-rpassword = "7.3"
+flexi_logger = "0.32"
 async-trait = "0.1"
 base64 = "0.23"
 md-5 = "0.11"
@@ -37,9 +36,10 @@ sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+rpassword = "7.3"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 winit = { version = "0.30", default-features = false }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_Rras",
   "Win32_NetworkManagement_IpHelper",
@@ -63,7 +63,7 @@ windows = { version = "0.62", features = [
 windows-service = "0.8"
 tauri-winrt-notification = "0.8"
 # Windows tray only; GTK/libxdo defaults pull in unused Linux dependencies.
-tray-icon = { version = "0.26", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
 
 [profile.release]
 opt-level = "z"
