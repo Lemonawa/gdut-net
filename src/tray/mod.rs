@@ -12,6 +12,7 @@
 //! 驱动——托盘线程没有全局 tokio executor，不能假设 runtime 存在；
 //! `SyncSession` 每次自建，`ipc_loop` 整条回路复用一个。
 
+mod billing;
 mod gui;
 
 use std::sync::mpsc;

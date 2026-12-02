@@ -1,6 +1,6 @@
 [package]
 name = "gdut-net"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 license = "WTFPL"
 
@@ -39,6 +39,12 @@ tempfile = "3"
 rpassword = "7.3"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 winit = { version = "0.30", default-features = false }
+webview2-com = "0.38.2"
+windows-webview = { package = "windows", version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_WindowsAndMessaging",
+] }
 windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_Rras",

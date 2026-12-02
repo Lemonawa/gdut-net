@@ -3,7 +3,7 @@
 //!
 //! 视觉方向"校园一卡通 / 圈存机"（`.impeccable/surfaces/src-tray-gui-rs.md`）：
 //! 顶部卡面（卡蓝地、学号如卡号、状态章），中部票纸白小票（大字状态、虚线字段
-//! 行、事件流水），底部圈存机软键排。单窗口 460×540；不发网络请求，命令走 IPC。
+//! 行、账务与事件流水），底部圈存机软键排。拨号与切换网络模式的命令走 IPC。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use crate::ipc::commands::CommandSender;
 use crate::ipc::protocol::{Command, HeartbeatStatus, NetMode, StateSnapshot};
 use crate::status::Primary;
 
+use super::billing::{self, Billing};
 use super::SharedSnapshot;
 
 // ---- 校园卡色板（方向契约的精确取值；与安装器同一世界）----
@@ -170,11 +171,17 @@ fn run_window(
             if let Ok(mut g) = shared.lock() {
                 *g = GuiState::Live(cc.egui_ctx.clone());
             }
+            let student_id = load_student_id();
+            let mut billing = Billing::default();
+            if font_ok && student_id.is_some() {
+                billing.check(&cc.egui_ctx);
+            }
             Ok(Box::new(Gui {
                 snapshot,
                 command_tx,
-                student_id: load_student_id(),
+                student_id,
                 cfg_mtime: config_mtime(),
+                billing,
                 font_ok,
                 stamp_t: 1.0,
                 last_word: None,
@@ -249,6 +256,7 @@ struct Gui {
     /// 卡面学号（R4：配置 mtime 变化时重读）。
     student_id: Option<String>,
     cfg_mtime: Option<std::time::SystemTime>,
+    billing: Billing,
     /// CJK 字体是否可用；false 时整页英文提示，避免豆腐块。
     font_ok: bool,
     /// 状态章重盖动效进度（0→1）；状态字变化时归零。
@@ -270,9 +278,14 @@ impl eframe::App for Gui {
         // 修改账号密码后配置变了：mtime 变化才重读（ruling R4）。
         let mtime = config_mtime();
         if mtime != self.cfg_mtime {
-            self.student_id = load_student_id();
+            let student_id = load_student_id();
+            if student_id != self.student_id {
+                self.billing = Billing::default();
+                self.student_id = student_id;
+            }
             self.cfg_mtime = mtime;
         }
+        self.billing.poll(&ctx);
 
         let snap = self.snapshot.lock().ok().and_then(|g| g.clone());
         let view = status_view(snap.as_ref());
@@ -308,8 +321,10 @@ impl eframe::App for Gui {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| match snap.as_ref() {
-                            Some(s) => receipt(ui, s, &view, &self.command_tx, body_h),
-                            None => service_down(ui, &view),
+                            Some(s) => {
+                                receipt(ui, s, &view, &self.command_tx, &mut self.billing, body_h)
+                            }
+                            None => service_down(ui, &view, &mut self.billing),
                         });
                 });
                 // 软键排占满剩余高度（蓝条一直铺到窗口底边）。
@@ -387,15 +402,9 @@ fn card_face(ui: &mut egui::Ui, view: &StampView, student_id: Option<&str>, stam
             ui.add_space(8.0);
             ui.label(egui::RichText::new("学号").color(CARD_DIM).size(12.0));
             ui.add_space(1.0);
-            let id = student_id.unwrap_or("—");
-            let id_text = if id == "—" {
-                id.to_string()
-            } else {
-                grouped_id(id)
-            };
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(id_text)
+                    egui::RichText::new(student_id.unwrap_or("—"))
                         .color(PAPER_WHITE)
                         .monospace()
                         .size(24.0),
@@ -483,6 +492,7 @@ fn receipt(
     s: &StateSnapshot,
     view: &StampView,
     command_tx: &CommandSender,
+    billing: &mut Billing,
     body_h: f32,
 ) {
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -504,6 +514,10 @@ fn receipt(
         }
         ui.add_space(6.0);
         mode_radios(ui, s.mode, command_tx);
+        ui.add_space(8.0);
+        dashed_rule(ui);
+        ui.add_space(6.0);
+        billing_section(ui, billing);
         ui.add_space(8.0);
         dashed_rule(ui);
         ui.add_space(6.0);
@@ -551,6 +565,179 @@ fn receipt(
                 }
             });
     });
+}
+
+fn billing_section(ui: &mut egui::Ui, billing: &mut Billing) {
+    use billing::State;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("校园网账务")
+                .color(INK_BLACK)
+                .size(13.0)
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let action = match billing.state {
+                State::Idle => "查询",
+                State::Loading => "查询中…",
+                State::Challenge(_) => "换一张",
+                State::Ready => "刷新",
+                State::Rejected
+                | State::AccountUnavailable
+                | State::Failed
+                | State::Unavailable => "重试",
+            };
+            if ui
+                .add_enabled_ui(!matches!(billing.state, State::Loading), |ui| {
+                    soft_key(ui, action)
+                })
+                .inner
+                .clicked()
+            {
+                billing.check(ui.ctx());
+            }
+        });
+    });
+
+    if let State::Challenge(challenge) = &mut billing.state {
+        let hint = if challenge.retry {
+            "查询未通过，请输入新验证码。"
+        } else {
+            "学校要求输入验证码。"
+        };
+        ui.label(egui::RichText::new(hint).color(INK_SECONDARY).size(12.0));
+        ui.add_space(2.0);
+        let submit = ui
+            .horizontal(|ui| {
+                let size = challenge.image.size_vec2();
+                let scale = (115.0 / size.x).min(36.0 / size.y);
+                ui.add(egui::Image::new(&challenge.image).fit_to_exact_size(size * scale));
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut challenge.answer)
+                        .desired_width(84.0)
+                        .char_limit(16)
+                        .hint_text("验证码"),
+                );
+                let enter =
+                    input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.add_enabled_ui(!challenge.answer.trim().is_empty(), |ui| {
+                    soft_key(ui, "查询")
+                })
+                .inner
+                .clicked()
+                    || enter
+            })
+            .inner;
+        if submit {
+            billing.submit_challenge(ui.ctx());
+        }
+        return;
+    }
+
+    if let Some(details) = &billing.details {
+        let fields = [
+            (
+                "网费余额",
+                details.balance.as_ref().map(|value| format!("{value} 元")),
+            ),
+            ("到期日", details.expires.clone()),
+            (
+                "剩余月数",
+                details.months.map(|value| format!("{value} 个月")),
+            ),
+        ];
+        ui.add_space(4.0);
+        billing_fields(ui, fields);
+        ui.add_space(6.0);
+        traffic_section(ui, details.traffic.as_ref());
+    }
+
+    let hint = match billing.state {
+        State::Idle => "使用已保存的校园网账号查询。",
+        State::Rejected => "学校未接受已保存的账号密码，请核对后重试。",
+        State::AccountUnavailable => "无法读取已保存的账号密码，请检查校园网设置。",
+        State::Failed if billing.details.is_some() => "刷新失败，显示上次查询结果。",
+        State::Failed => "暂时无法读取账务，请稍后重试。",
+        State::Unavailable => "账务查询组件不可用，请检查 Microsoft Edge WebView2。",
+        State::Loading | State::Ready | State::Challenge(_) => return,
+    };
+    ui.label(egui::RichText::new(hint).color(INK_SECONDARY).size(12.0));
+}
+
+fn traffic_section(ui: &mut egui::Ui, traffic: Option<&billing::Traffic>) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("近 7 天流量")
+                .color(INK_BLACK)
+                .size(12.0)
+                .strong(),
+        )
+        .on_hover_text("按学校近 7 个自然日的上网记录汇总，含今天。");
+        if let Some(traffic) = traffic {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} 至 {}", traffic.start_date, traffic.end_date))
+                        .color(INK_SECONDARY)
+                        .size(11.0),
+                );
+            });
+        }
+    });
+    if let Some(traffic) = traffic {
+        let fields = [
+            ("总量", traffic.total_mb),
+            ("上传", traffic.upload_mb),
+            ("下载", traffic.download_mb),
+        ];
+        ui.columns(fields.len(), |columns| {
+            for ((label, mb), column) in fields.into_iter().zip(columns) {
+                column.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(egui::RichText::new(label).color(INK_SECONDARY).size(11.0));
+                    let value = mb.map_or_else(|| "—".into(), format_traffic);
+                    ui.label(
+                        egui::RichText::new(value)
+                            .color(INK_BLACK)
+                            .size(13.0)
+                            .monospace(),
+                    );
+                });
+            }
+        });
+    } else {
+        ui.label(
+            egui::RichText::new("暂时无法读取流量")
+                .color(INK_SECONDARY)
+                .size(12.0),
+        );
+    }
+}
+
+fn billing_fields(ui: &mut egui::Ui, fields: [(&str, Option<String>); 3]) {
+    ui.columns(fields.len(), |columns| {
+        for ((label, value), column) in fields.into_iter().zip(columns) {
+            column.label(egui::RichText::new(label).color(INK_SECONDARY).size(11.0));
+            column.label(
+                egui::RichText::new(value.as_deref().unwrap_or("—"))
+                    .color(INK_BLACK)
+                    .size(13.0)
+                    .monospace(),
+            );
+        }
+    });
+}
+
+fn format_traffic(mb: f64) -> String {
+    if mb >= 1000.0 {
+        format!("{:.2} GB", mb / 1000.0)
+    } else if mb == 0.0 {
+        "0 MB".into()
+    } else if mb < 0.01 {
+        "<0.01 MB".into()
+    } else {
+        format!("{mb:.2} MB")
+    }
 }
 
 /// 大字状态 + 出口（出口未知时如实写 —）。
@@ -622,7 +809,7 @@ fn wireless_zh(s: &StateSnapshot) -> String {
 }
 
 /// 服务未运行页：大字状态 + 说明 + 启动服务（主按钮）。
-fn service_down(ui: &mut egui::Ui, view: &StampView) {
+fn service_down(ui: &mut egui::Ui, view: &StampView, billing: &mut Billing) {
     ui.spacing_mut().item_spacing.y = 2.0;
     let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 0));
     frame.show(ui, |ui| {
@@ -653,6 +840,10 @@ fn service_down(ui: &mut egui::Ui, view: &StampView) {
                 .color(INK_SECONDARY)
                 .size(12.5),
         );
+        ui.add_space(8.0);
+        dashed_rule(ui);
+        ui.add_space(6.0);
+        billing_section(ui, billing);
     });
 }
 
@@ -781,16 +972,6 @@ fn no_font_notice(ui: &mut egui::Ui) {
     );
 }
 
-/// 卡号式分组：每 4 个字符一组（"3124000000" → "3124 0000 00"）。
-fn grouped_id(id: &str) -> String {
-    let chars: Vec<char> = id.chars().collect();
-    chars
-        .chunks(4)
-        .map(|c| c.iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 // ---- 外部动作 ----
 
 /// 改密码 / 启动服务：拉起安装目录的 setup（它自提权，弹一次 UAC）。
@@ -885,12 +1066,5 @@ mod tests {
         assert!(status_view(Some(&snap(SessionStatus::Idle, WPhase::Off)))
             .light
             .is_none());
-    }
-
-    #[test]
-    fn grouped_id_prints_like_card_number() {
-        assert_eq!(grouped_id("3124000000"), "3124 0000 00");
-        assert_eq!(grouped_id(""), "");
-        assert_eq!(grouped_id("1234567890123456"), "1234 5678 9012 3456");
     }
 }
