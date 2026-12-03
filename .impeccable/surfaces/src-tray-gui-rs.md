@@ -12,7 +12,7 @@ Audience: 作者与安装 gdut-net 的 GDUT 学生；宿舍桌面、中文 Windo
 Job: 一眼看懂"我的网现在怎么样"，一键处理；不需要读文档。
 Action/task: 看状态（已连接 / 重拨中 / 认证失败 / 无线接管 / 服务未运行）、立即重拨、切模式、修改账号密码、打开日志目录。
 Proof/content: 实时快照（状态、出口、IP、在线时长、上次掉线、心跳、事件环）、版本号；不展示密码。
-Constraints: 单窗口 460×540、关窗=隐藏、500ms 刷新、egui glow、系统 CJK 字体、不发网络请求（命令走 IPC）。
+Constraints: 单窗口 460×600、关窗=隐藏、500ms 刷新、egui glow、系统 CJK 字体、不发网络请求（命令走 IPC）。
 
 Chosen direction: 校园一卡通 / 圈存机（卡面 + 票纸小票 + 读卡灯）。
 Memorable moment: 状态章——状态变化时顶部卡面重盖一枚章；事件以"小票流水"一行行印出。

@@ -27,6 +27,7 @@ pub enum Primary {
     Dialing,
     Backoff,
     AuthFail,
+    EthernetLinkDown,
     Idle,
 }
 
@@ -36,7 +37,7 @@ pub struct StatusView {
     pub light: Light,
 }
 
-/// 优先级：有线已连接 > 无线已接管 > 有线进行中/失败/空闲；无快照 = 服务未运行。
+/// 网线尚未确认断开且有线已连接时优先用有线，其次呈现接管中的无线。
 pub fn view(s: Option<&StateSnapshot>) -> StatusView {
     let Some(s) = s else {
         return StatusView {
@@ -44,7 +45,8 @@ pub fn view(s: Option<&StateSnapshot>) -> StatusView {
             light: Light::Off,
         };
     };
-    if s.status == SessionStatus::Connected {
+    let link_down = s.wired_link_down();
+    if s.status == SessionStatus::Connected && !link_down {
         return StatusView {
             primary: Primary::Connected,
             light: Light::Wired,
@@ -54,6 +56,12 @@ pub fn view(s: Option<&StateSnapshot>) -> StatusView {
         return StatusView {
             primary: Primary::WirelessOnline,
             light: Light::Wireless,
+        };
+    }
+    if link_down {
+        return StatusView {
+            primary: Primary::EthernetLinkDown,
+            light: Light::Off,
         };
     }
     let primary = match s.status {
@@ -80,6 +88,7 @@ impl Primary {
             Primary::Dialing => "拨号中",
             Primary::Backoff => "重拨中",
             Primary::AuthFail => "认证失败",
+            Primary::EthernetLinkDown => "网线未连接",
             Primary::Idle => "空闲",
         }
     }
@@ -113,6 +122,22 @@ pub fn session_en(s: SessionStatus) -> &'static str {
         SessionStatus::Connected => "Connected",
         SessionStatus::Backoff => "Backoff (retrying)",
         SessionStatus::AuthFail => "Auth failed",
+    }
+}
+
+pub fn wired_status_zh(s: &StateSnapshot) -> &'static str {
+    if s.wired_link_down() {
+        Primary::EthernetLinkDown.word_zh()
+    } else {
+        session_zh(s.status)
+    }
+}
+
+pub fn wired_status_en(s: &StateSnapshot) -> &'static str {
+    if s.wired_link_down() {
+        "Waiting for Ethernet link"
+    } else {
+        session_en(s.status)
     }
 }
 
@@ -172,7 +197,7 @@ pub fn status_line_zh(s: Option<&StateSnapshot>) -> String {
     };
     format!(
         "有线：{} · WiFi：{}",
-        session_zh(s.status),
+        wired_status_zh(s),
         wphase_zh(s.wireless.phase)
     )
 }

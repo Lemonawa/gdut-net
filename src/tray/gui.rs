@@ -17,6 +17,7 @@ use crate::ipc::protocol::{Command, HeartbeatStatus, NetMode, StateSnapshot};
 use crate::status::Primary;
 
 use super::billing::{self, Billing};
+use super::campus_traffic::{self, Reading, SharedTraffic};
 use super::SharedSnapshot;
 
 // ---- 校园卡色板（方向契约的精确取值；与安装器同一世界）----
@@ -78,6 +79,7 @@ pub(crate) fn show_or_focus(
     shared: GuiShared,
     snapshot: SharedSnapshot,
     command_tx: CommandSender,
+    campus_traffic: SharedTraffic,
 ) {
     let mut state = match shared.lock() {
         Ok(g) => g,
@@ -112,7 +114,7 @@ pub(crate) fn show_or_focus(
         .spawn(move || {
             // panic 也是退出路径：catch 住后同样落 Dead，绝不把 Starting 留下。
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_window(Arc::clone(&shared2), snapshot, command_tx)
+                run_window(Arc::clone(&shared2), snapshot, command_tx, campus_traffic)
             })) {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("GUI thread panicked")),
@@ -137,27 +139,63 @@ pub(crate) fn show_or_focus(
     }
 }
 
+fn window_options() -> anyhow::Result<NativeOptions> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("app-icon.png"))?;
+    Ok(NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("GDUT Net 校园网")
+            // Leave room for the entire billing section above the fixed footer.
+            .with_inner_size(egui::vec2(460.0, 600.0))
+            .with_icon(icon)
+            .with_resizable(false),
+        renderer: Renderer::Glow,
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows as _;
+            builder.with_any_thread(true);
+        })),
+        ..Default::default()
+    })
+}
+
+/// Explorer can cache the button icon before eframe applies its runtime icon on the first frame.
+fn set_initial_taskbar_icon(cc: &eframe::CreationContext<'_>) -> anyhow::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, SendMessageW, ICON_BIG, WM_SETICON};
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    let RawWindowHandle::Win32(window) = cc.window_handle()?.as_raw() else {
+        anyhow::bail!("Missing Win32 window handle");
+    };
+    // Group 101 in app-icon.res. LoadIconW returns a shared, process-owned handle.
+    const ICON_RESOURCE_ID: usize = 101;
+    unsafe {
+        let module = GetModuleHandleW(PCWSTR::null())?;
+        let icon = LoadIconW(Some(HINSTANCE(module.0)), PCWSTR(ICON_RESOURCE_ID as _))?;
+        SendMessageW(
+            HWND(window.hwnd.get() as _),
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+    }
+    Ok(())
+}
+
 fn run_window(
     shared: GuiShared,
     snapshot: SharedSnapshot,
     command_tx: CommandSender,
+    campus_traffic: SharedTraffic,
 ) -> anyhow::Result<()> {
-    let mut options = NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("GDUT Net 校园网")
-            .with_inner_size(egui::vec2(460.0, 540.0))
-            .with_resizable(false),
-        renderer: Renderer::Glow,
-        ..Default::default()
-    };
-    options.event_loop_builder = Some(Box::new(|builder| {
-        use winit::platform::windows::EventLoopBuilderExtWindows as _;
-        builder.with_any_thread(true);
-    }));
     eframe::run_native(
         "gdut-net-gui",
-        options,
+        window_options()?,
         Box::new(move |cc| {
+            if let Err(e) = set_initial_taskbar_icon(cc) {
+                log::debug!("Taskbar resource icon unavailable: {e:#}");
+            }
             install_style(&cc.egui_ctx);
             // 中文字体必须显式注入；失败时整页退回英文提示（见 Gui::ui），
             // 绝不让中文渲染成豆腐块。
@@ -182,6 +220,7 @@ fn run_window(
                 student_id,
                 cfg_mtime: config_mtime(),
                 billing,
+                campus_traffic,
                 font_ok,
                 stamp_t: 1.0,
                 last_word: None,
@@ -257,6 +296,7 @@ struct Gui {
     student_id: Option<String>,
     cfg_mtime: Option<std::time::SystemTime>,
     billing: Billing,
+    campus_traffic: SharedTraffic,
     /// CJK 字体是否可用；false 时整页英文提示，避免豆腐块。
     font_ok: bool,
     /// 状态章重盖动效进度（0→1）；状态字变化时归零。
@@ -288,6 +328,7 @@ impl eframe::App for Gui {
         self.billing.poll(&ctx);
 
         let snap = self.snapshot.lock().ok().and_then(|g| g.clone());
+        let reading = campus_traffic::read(&self.campus_traffic);
         let view = status_view(snap.as_ref());
 
         // 状态章重盖：状态字变化时重新压一枚章（短促淡入 + 压印）。
@@ -321,10 +362,16 @@ impl eframe::App for Gui {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| match snap.as_ref() {
-                            Some(s) => {
-                                receipt(ui, s, &view, &self.command_tx, &mut self.billing, body_h)
-                            }
-                            None => service_down(ui, &view, &mut self.billing),
+                            Some(s) => receipt(
+                                ui,
+                                s,
+                                &view,
+                                &self.command_tx,
+                                &mut self.billing,
+                                reading,
+                                body_h,
+                            ),
+                            None => service_down(ui, &view, &mut self.billing, reading),
                         });
                 });
                 // 软键排占满剩余高度（蓝条一直铺到窗口底边）。
@@ -359,8 +406,8 @@ fn status_view(s: Option<&StateSnapshot>) -> StampView {
             (INK_BLACK, PAPER_WHITE, INK_BLACK, Some(PAPER_WHITE))
         }
         Primary::AuthFail => (VERMILION, PAPER_WHITE, VERMILION, Some(VERMILION)),
-        // 空闲：空白章（纸面 + 墨字），像一张未启用的卡。
-        Primary::Idle => (PAPER_WHITE, INK_BLACK, INK_BLACK, None),
+        // 空闲或等待网线：空白章（纸面 + 墨字）。
+        Primary::Idle | Primary::EthernetLinkDown => (PAPER_WHITE, INK_BLACK, INK_BLACK, None),
     };
     StampView {
         word: v.primary.word_zh(),
@@ -389,11 +436,7 @@ fn card_face(ui: &mut egui::Ui, view: &StampView, student_id: Option<&str>, stam
                 |ui| {
                     reader_light(ui, view.light);
                     ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("GDUT Net · 校园网一卡通")
-                            .color(CARD_DIM)
-                            .size(13.0),
-                    );
+                    ui.label(egui::RichText::new("GDUT Net").color(CARD_DIM).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         status_stamp(ui, view, stamp_t);
                     });
@@ -493,6 +536,7 @@ fn receipt(
     view: &StampView,
     command_tx: &CommandSender,
     billing: &mut Billing,
+    reading: Reading,
     body_h: f32,
 ) {
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -501,7 +545,7 @@ fn receipt(
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add_space(8.0);
-        status_row(ui, view);
+        status_row(ui, view, reading);
         ui.add_space(6.0);
         dashed_rule(ui);
         ui.add_space(6.0);
@@ -509,7 +553,17 @@ fn receipt(
         ui.add_space(8.0);
         dashed_rule(ui);
         ui.add_space(8.0);
-        if primary_button(ui, "立即重拨").clicked() {
+        let link_down = s.wired_link_down();
+        let redial_label = if link_down {
+            "等待网线连接"
+        } else {
+            "立即重拨"
+        };
+        if ui
+            .add_enabled_ui(!link_down, |ui| primary_button(ui, redial_label))
+            .inner
+            .clicked()
+        {
             command_tx.send(Command::Redial);
         }
         ui.add_space(6.0);
@@ -741,7 +795,7 @@ fn format_traffic(mb: f64) -> String {
 }
 
 /// 大字状态 + 出口（出口未知时如实写 —）。
-fn status_row(ui: &mut egui::Ui, view: &StampView) {
+fn status_row(ui: &mut egui::Ui, view: &StampView, reading: Reading) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(view.word)
@@ -756,6 +810,47 @@ fn status_row(ui: &mut egui::Ui, view: &StampView) {
                     .size(13.0),
             );
         });
+    });
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("全校出口上行")
+                .color(INK_SECONDARY)
+                .size(12.0),
+        )
+        .on_hover_text("来自广工网信中心首页，托盘在后台持续查询。");
+        match reading {
+            Reading::Current(sample) | Reading::Previous(sample) => {
+                ui.label(
+                    egui::RichText::new(sample.rate())
+                        .color(INK_BLACK)
+                        .size(13.0)
+                        .monospace(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let prefix = if matches!(reading, Reading::Previous(_)) {
+                        "上次查询"
+                    } else {
+                        "查询于"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{prefix} {}（北京时间）",
+                            sample.beijing_time()
+                        ))
+                        .color(INK_SECONDARY)
+                        .size(11.0),
+                    );
+                });
+            }
+            Reading::Loading | Reading::Unavailable => {
+                let message = if matches!(reading, Reading::Loading) {
+                    "读取中…"
+                } else {
+                    "暂时无法读取"
+                };
+                ui.label(egui::RichText::new(message).color(INK_SECONDARY).size(12.0));
+            }
+        }
     });
 }
 
@@ -809,13 +904,13 @@ fn wireless_zh(s: &StateSnapshot) -> String {
 }
 
 /// 服务未运行页：大字状态 + 说明 + 启动服务（主按钮）。
-fn service_down(ui: &mut egui::Ui, view: &StampView, billing: &mut Billing) {
+fn service_down(ui: &mut egui::Ui, view: &StampView, billing: &mut Billing, reading: Reading) {
     ui.spacing_mut().item_spacing.y = 2.0;
     let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 0));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add_space(8.0);
-        status_row(ui, view);
+        status_row(ui, view, reading);
         ui.add_space(6.0);
         dashed_rule(ui);
         ui.add_space(8.0);
@@ -998,6 +1093,7 @@ mod tests {
     fn snap(status: SessionStatus, phase: WPhase) -> StateSnapshot {
         StateSnapshot {
             status,
+            ethernet_link_up: None,
             since_unix: None,
             ip: None,
             last_drop_reason: None,

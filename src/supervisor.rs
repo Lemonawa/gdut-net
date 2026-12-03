@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::config::Config;
 use crate::ipc::protocol::{
     Command, EventLog, HeartbeatStatus, NetMode, SessionStatus, StateSnapshot, WPhase,
-    WirelessSnapshot,
+    WirelessSnapshot, ETHERNET_LINK_DOWN_REASON,
 };
 use crate::probe::ProbeVerdict;
 use crate::watchdog::SessionView;
@@ -566,7 +566,7 @@ impl Supervisor {
                 let since = *self.failing_since_ms.get_or_insert(now);
                 // 拔线暂停不是失败：此刻 WLAN 可能正在承载，弹凭据提示误导。
                 let link_paused = self.eth_link == Some(false)
-                    || self.session.last_drop_reason.as_deref() == Some("Ethernet link down");
+                    || self.session.last_drop_reason.as_deref() == Some(ETHERNET_LINK_DOWN_REASON);
                 if now.saturating_sub(since) >= REDIAL_FAILING_TOAST_AFTER_MS && !link_paused {
                     let body = format!(
                         "Redial failed for {} minutes ({} attempts), check network or credentials",
@@ -864,6 +864,7 @@ impl Supervisor {
         };
         StateSnapshot {
             status: self.session.status,
+            ethernet_link_up: self.eth_link,
             since_unix: self.session.since_unix,
             ip: self.ppp_ip.clone(),
             last_drop_reason: self.session.last_drop_reason.clone(),

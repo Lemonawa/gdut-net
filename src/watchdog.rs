@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 
 use crate::backoff::Backoff;
-use crate::ipc::protocol::SessionStatus;
+use crate::ipc::protocol::{SessionStatus, ETHERNET_LINK_DOWN_REASON};
 use crate::probe::ProbeVerdict;
 use crate::ras::ErrKind;
 
@@ -225,11 +225,11 @@ impl Watchdog {
         // 直到重启 RasMan/系统。链路 down 期间不碰端口，每 5s 轮询；
         // 链路恢复由 runtime 转 request_redial 立即触发本函数。
         if self.eth_link == Some(false) {
-            if self.last_drop_reason.as_deref() != Some("Ethernet link down") {
+            if self.last_drop_reason.as_deref() != Some(ETHERNET_LINK_DOWN_REASON) {
                 log::info!("Ethernet link down, dial paused (waiting for cable)");
             }
             self.phase = Phase::Backoff;
-            self.last_drop_reason = Some("Ethernet link down".to_string());
+            self.last_drop_reason = Some(ETHERNET_LINK_DOWN_REASON.to_string());
             return LINK_DOWN_RETRY;
         }
         self.phase = Phase::Dialing;

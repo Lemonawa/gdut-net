@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+pub(crate) const ETHERNET_LINK_DOWN_REASON: &str = "Ethernet link down";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
@@ -53,6 +55,9 @@ pub struct WirelessSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub status: SessionStatus,
+    /// Physical Ethernet carrier. Older services and unavailable samples omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethernet_link_up: Option<bool>,
     pub since_unix: Option<u64>,
     pub ip: Option<String>,
     pub last_drop_reason: Option<String>,
@@ -67,6 +72,14 @@ pub struct StateSnapshot {
 }
 
 impl StateSnapshot {
+    pub fn wired_link_down(&self) -> bool {
+        // Older services reported a paused dial as Backoff with this drop reason.
+        self.ethernet_link_up == Some(false)
+            || (self.ethernet_link_up.is_none()
+                && self.status == SessionStatus::Backoff
+                && self.last_drop_reason.as_deref() == Some(ETHERNET_LINK_DOWN_REASON))
+    }
+
     /// 在线时长 `HH:MM:SS`（自 `since_unix` 起算）；无会话为 `—`。
     pub fn uptime_text(&self) -> String {
         self.since_unix.map_or_else(

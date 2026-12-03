@@ -13,7 +13,9 @@
 //! `SyncSession` 每次自建，`ipc_loop` 整条回路复用一个。
 
 mod billing;
+mod campus_traffic;
 mod gui;
+mod hover_tip;
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -34,7 +36,9 @@ use crate::ipc::session::{Session, SyncSession};
 use crate::status::Light;
 use crate::win32::{reg, wide};
 
+use campus_traffic::{Reading, SharedTraffic};
 use gui::{GuiShared, GuiState};
+use hover_tip::HoverTip;
 
 /// 后台线程 connect 失败后的重试间隔。
 const CONNECT_RETRY: Duration = Duration::from_secs(3);
@@ -153,8 +157,18 @@ fn message_box_home_mode_hint() {
 }
 
 /// 从泵线程显示/聚焦常驻 GUI：窗口线程活 → 唤醒；否则新建。
-fn show_gui(gui: &GuiShared, snapshot: &SharedSnapshot, command_tx: &CommandSender) {
-    gui::show_or_focus(Arc::clone(gui), Arc::clone(snapshot), command_tx.clone());
+fn show_gui(
+    gui: &GuiShared,
+    snapshot: &SharedSnapshot,
+    command_tx: &CommandSender,
+    traffic: &SharedTraffic,
+) {
+    gui::show_or_focus(
+        Arc::clone(gui),
+        Arc::clone(snapshot),
+        command_tx.clone(),
+        Arc::clone(traffic),
+    );
 }
 
 /// 32x32 RGBA 方块图标（代码生成，无需二进制图片资源）：2px 透明留白，
@@ -293,6 +307,7 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
         }
     };
     register_aumid();
+    hover_tip::use_physical_screen_coords();
 
     let snapshot: SharedSnapshot = Arc::new(Mutex::new(None));
 
@@ -346,10 +361,38 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
         .with_menu(Box::new(menu))
         // 左键留给日常 GUI；右键仍弹原生菜单。
         .with_menu_on_left_click(false)
+        .with_menu_on_right_click(false)
         .build()
         .map_err(|e| anyhow!("Failed to create tray icon: {e}"))?;
     let mut last_kind = IconKind::Down;
-    let mut last_tooltip = crate::status::status_line_zh(None);
+    let mut hover_tip = HoverTip::new(windows::Win32::Foundation::HWND(tray.window_handle()))
+        .and_then(|tip| {
+            // Only one tooltip should appear. On failure keep the shell tooltip active.
+            tray.set_tooltip(None::<&str>)?;
+            Ok(tip)
+        })
+        .map_err(|e| log::warn!("Live tray tooltip unavailable: {e:#}"))
+        .ok();
+    let mut last_tooltip = String::new();
+    let mut clicked_while_hovering = false;
+    let shared_traffic = SharedTraffic::default();
+    let hover_updates = campus_traffic::start(&shared_traffic)
+        .map_err(|e| {
+            log::warn!("Failed to start campus traffic worker: {e:#}");
+            if let Ok(mut shared) = shared_traffic.lock() {
+                *shared = Reading::Unavailable;
+            }
+        })
+        .ok();
+    let mut fast_refresh = false;
+    let mut update_refresh = |fast| {
+        if fast_refresh != fast {
+            if let Some(updates) = &hover_updates {
+                let _ = updates.send(fast);
+            }
+            fast_refresh = fast;
+        }
+    };
 
     // Status updates return to the pump; all UI commands use a bounded mailbox
     // and a dedicated transport worker, so unavailable services cannot stall it.
@@ -382,7 +425,7 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
     };
     let gui: GuiShared = Arc::new(Mutex::new(GuiState::Absent));
     if show_gui_at_start {
-        show_gui(&gui, &snapshot, &command_tx);
+        show_gui(&gui, &snapshot, &command_tx, &shared_traffic);
     }
 
     let menu_rx = MenuEvent::receiver();
@@ -392,26 +435,41 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
         // 限时泵 + 命名事件：排空 win32 消息后让主线程周期醒来，处理菜单/
         // 托盘事件与跨线程通道（均可能无对应 win32 消息可排）。
         let pump = pump_once(Some(Duration::from_millis(200)), Some(&wake_event))?;
-        if pump.processed {
-            // 还有积压消息：先不碰通道，下一拍继续排空。
-            continue;
-        }
         if pump.woke {
             log::info!("Show-GUI request received");
-            show_gui(&gui, &snapshot, &command_tx);
+            show_gui(&gui, &snapshot, &command_tx, &shared_traffic);
         }
 
         // 左键单击托盘 → 打开日常 GUI（菜单已改为只右键弹）。
+        use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
         while let Ok(ev) = tray_rx.try_recv() {
-            if let tray_icon::TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
+            if let TrayIconEvent::Click {
+                button,
+                button_state: MouseButtonState::Up,
                 ..
             } = ev
             {
-                show_gui(&gui, &snapshot, &command_tx);
+                clicked_while_hovering = true;
+                if let Some(tip) = &mut hover_tip {
+                    tip.hide();
+                }
+                match button {
+                    MouseButton::Left => show_gui(&gui, &snapshot, &command_tx, &shared_traffic),
+                    MouseButton::Right => {
+                        update_refresh(false);
+                        tray.show_menu();
+                    }
+                    MouseButton::Middle => {}
+                }
             }
         }
+        let anchor = hover_tip::anchor_if_hovered(&tray);
+        if anchor.is_none() {
+            clicked_while_hovering = false;
+        }
+        let anchor = anchor.filter(|_| !clicked_while_hovering);
+        update_refresh(anchor.is_some());
+        let reading = campus_traffic::read(&shared_traffic);
         while let Ok(event) = menu_rx.try_recv() {
             if event.id == *mode_exclusive.id() {
                 command_tx.send(Command::SetMode {
@@ -424,7 +482,7 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
             } else if event.id == *redial_item.id() {
                 command_tx.send(Command::Redial);
             } else if event.id == *panel_item.id() {
-                show_gui(&gui, &snapshot, &command_tx);
+                show_gui(&gui, &snapshot, &command_tx, &shared_traffic);
             } else if event.id == *quit_item.id() {
                 std::process::exit(0);
             }
@@ -447,6 +505,10 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
             let mode = guard.as_ref().map_or_else(NetMode::default, |s| s.mode);
             mode_exclusive.set_checked(mode == NetMode::WiredExclusive);
             mode_standby.set_checked(mode == NetMode::WiredPlusStandby);
+            let can_redial = !guard.as_ref().is_some_and(StateSnapshot::wired_link_down);
+            if redial_item.is_enabled() != can_redial {
+                redial_item.set_enabled(can_redial);
+            }
             let kind = icon_kind(guard.as_ref());
             if kind != last_kind {
                 if let Some(icon) = icon_for(&icons, kind) {
@@ -456,12 +518,17 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
                 }
                 last_kind = kind;
             }
-            // tooltip 与菜单首行用同一句话；状态文本变了就更新（图标可能没变，
-            // 例如 退避重拨 → 认证失败 同属 Backoff 灯）。
-            if last_tooltip != want_status {
-                tray.set_tooltip(Some(format!("gdut-net — {want_status}")))
-                    .ok();
-                last_tooltip = want_status;
+            match (&mut hover_tip, anchor) {
+                (Some(tip), Some(anchor)) => {
+                    tip.show(anchor, &format!("{want_status}\n{}", reading.tooltip()));
+                }
+                (Some(tip), None) => tip.hide(),
+                (None, _) => {
+                    let text = format!("gdut-net — {want_status}\n{}", reading.tooltip());
+                    if text != last_tooltip && tray.set_tooltip(Some(&text)).is_ok() {
+                        last_tooltip = text;
+                    }
+                }
             }
         }
     }
@@ -542,9 +609,8 @@ fn ipc_loop(snapshot: SharedSnapshot, status_tx: mpsc::Sender<String>) {
     }
 }
 
-/// 一拍泵结果：`processed` = 处理过消息（应 continue）；`woke` = 命名事件触发。
+/// 一拍泵结果：`woke` = 命名事件触发。
 struct Pump {
-    processed: bool,
     woke: bool,
 }
 
@@ -575,10 +641,7 @@ fn pump_once(timeout: Option<Duration>, wake: Option<&HANDLE>) -> Result<Pump> {
         processed = true;
     }
     if processed {
-        return Ok(Pump {
-            processed: true,
-            woke: false,
-        });
+        return Ok(Pump { woke: false });
     }
     match timeout {
         None => {
@@ -595,24 +658,17 @@ fn pump_once(timeout: Option<Duration>, wake: Option<&HANDLE>) -> Result<Pump> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            Ok(Pump {
-                processed: true,
-                woke: false,
-            })
+            Ok(Pump { woke: false })
         }
         Some(d) => {
             let timeout_ms = u32::try_from(d.as_millis()).unwrap_or(INFINITE - 1);
             let handles = wake.map(std::slice::from_ref);
             let res = unsafe { MsgWaitForMultipleObjects(handles, false, timeout_ms, QS_ALLINPUT) };
             if res == WAIT_TIMEOUT {
-                return Ok(Pump {
-                    processed: false,
-                    woke: false,
-                });
+                return Ok(Pump { woke: false });
             }
             // 句柄下标 0 = wake 事件（自动复位会清除信号）；其余为输入待排空。
             Ok(Pump {
-                processed: false,
                 woke: res == WAIT_OBJECT_0,
             })
         }

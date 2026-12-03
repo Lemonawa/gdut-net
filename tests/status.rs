@@ -1,11 +1,12 @@
 use gdut_net::ipc::protocol::{
     HeartbeatStatus, NetMode, SessionStatus, StateSnapshot, WPhase, WirelessSnapshot,
 };
-use gdut_net::status::{session_en, status_line_zh, view, Light, Primary};
+use gdut_net::status::{session_en, status_line_zh, view, wired_status_en, Light, Primary};
 
 fn snap() -> StateSnapshot {
     StateSnapshot {
         status: SessionStatus::Connected,
+        ethernet_link_up: None,
         since_unix: None,
         ip: None,
         last_drop_reason: None,
@@ -48,6 +49,42 @@ fn wireless_online_when_wired_not_connected() {
     );
     assert_eq!(v.primary.word_zh(), "无线接管");
     assert_eq!(v.primary.egress_zh(), "无线");
+}
+
+#[test]
+fn cable_down_prefers_wireless_even_while_wired_session_is_stale() {
+    let mut s = snap();
+    s.ethernet_link_up = Some(false);
+    let v = view(Some(&s));
+    assert_eq!(
+        (v.primary, v.light),
+        (Primary::EthernetLinkDown, Light::Off)
+    );
+    assert_eq!(v.primary.word_zh(), "网线未连接");
+    assert_eq!(wired_status_en(&s), "Waiting for Ethernet link");
+
+    s.wireless.phase = WPhase::Online;
+    for st in [SessionStatus::Connected, SessionStatus::Backoff] {
+        s.status = st;
+        let v = view(Some(&s));
+        assert_eq!(
+            (v.primary, v.light),
+            (Primary::WirelessOnline, Light::Wireless)
+        );
+        assert_eq!(status_line_zh(Some(&s)), "有线：网线未连接 · WiFi：已接管");
+    }
+}
+
+#[test]
+fn legacy_paused_redial_stops_showing_as_cable_down_when_link_returns() {
+    let mut s = snap();
+    s.status = SessionStatus::Backoff;
+    s.last_drop_reason = Some("Ethernet link down".into());
+    assert_eq!(status_line_zh(Some(&s)), "有线：网线未连接 · WiFi：关闭");
+
+    s.ethernet_link_up = Some(true);
+    assert_eq!(status_line_zh(Some(&s)), "有线：重拨中 · WiFi：关闭");
+    assert_eq!(wired_status_en(&s), "Backoff (retrying)");
 }
 
 #[test]

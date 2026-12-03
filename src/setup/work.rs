@@ -266,11 +266,12 @@ pub fn spawn_start_service(tx: Sender<Ev>) {
                 loop {
                     if let Ok(s) = query_status_once() {
                         use crate::ipc::protocol::SessionStatus::*;
-                        if matches!(s.status, Connected | Backoff | AuthFail) {
+                        if s.wired_link_down() || matches!(s.status, Connected | Backoff | AuthFail)
+                        {
                             step_done(
                                 &tx,
                                 STEP_WAIT_DIAL,
-                                &format!("等待拨号结果（{}）", crate::status::session_en(s.status)),
+                                &format!("有线状态（{}）", crate::status::wired_status_zh(&s)),
                             );
                             return Ok(());
                         }

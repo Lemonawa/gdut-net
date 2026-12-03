@@ -136,7 +136,7 @@ pub fn dispatch() -> Result<()> {
 /// 打印一帧 `status` 快照（词表来自 `crate::status`，布局逐字冻结）。
 #[cfg(windows)]
 fn print_status(s: &StateSnapshot) {
-    println!("Status:     {}", crate::status::session_en(s.status));
+    println!("Status:     {}", crate::status::wired_status_en(s));
     println!("Uptime:   {}", s.uptime_text());
     println!("IP:       {}", s.ip.as_deref().unwrap_or("—"));
     println!(

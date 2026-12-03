@@ -431,6 +431,19 @@ async fn cable_out_connected_session_steps_to_gated_backoff() {
     h.take_effects();
 
     h.world.link = Some(false);
+    let reactions = h.advance_to_wake().await; // t=2s：链路采样先于探测截止。
+    assert_eq!(
+        h.take_effects(),
+        vec![Effect::SampleLink, Effect::SetWatchdogLink(Some(false))]
+    );
+    let unplugged = reactions.iter().find_map(|r| r.snapshot.as_ref()).unwrap();
+    assert_eq!(unplugged.ethernet_link_up, Some(false));
+    assert_eq!(unplugged.status, SessionStatus::Connected);
+    assert_eq!(
+        gdut_net::status::status_line_zh(Some(unplugged)),
+        "有线：网线未连接 · WiFi：关闭"
+    );
+
     h.run_until(30_000).await; // 拔线后到点：第一次探测异常（复核 7.5s）
     assert!(h
         .take_effects()
@@ -466,6 +479,7 @@ async fn cable_out_connected_session_steps_to_gated_backoff() {
     );
     let snap = h.sup.snapshot();
     assert_eq!(snap.status, SessionStatus::Backoff);
+    assert!(snap.wired_link_down());
     assert_eq!(
         snap.last_drop_reason.as_deref(),
         Some("Ethernet link down"),
@@ -499,6 +513,8 @@ async fn link_restore_redials_immediately() {
         "I3/I5: link restore is a legitimate StepWatchdog trigger"
     );
     assert_eq!(h.dial_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(h.sup.snapshot().ethernet_link_up, Some(true));
+    assert!(!h.sup.snapshot().wired_link_down());
     assert!(h.ring_has("Ethernet link restored, redialing"));
 }
 
