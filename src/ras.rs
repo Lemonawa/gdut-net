@@ -38,17 +38,19 @@ mod tests {
 #[cfg(windows)]
 mod win {
     use std::mem::size_of;
+    use std::path::Path;
     use std::thread::sleep;
     use std::time::Duration;
 
     use anyhow::{anyhow, Result};
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
     use windows::Win32::NetworkManagement::Rras::{
-        self, ET_Require, RASCM_Password, RASCM_UserName, RASCS_Disconnected, RASET_Broadband,
-        RASFP_Ppp, RASNP_Ip, RASNP_Ipv6, RASNP_Ipx, RASNP_NetBEUI, RasDialW, RasEnumConnectionsW,
-        RasGetConnectStatusW, RasGetErrorStringW, RasHangUpW, RasSetCredentialsW,
-        RasSetEntryPropertiesW, HRASCONN, RASCONNSTATUSW, RASCONNW, RASCREDENTIALSW,
-        RASDIALPARAMSW, RASENTRYW,
+        self, ET_Optional, RASCM_Password, RASCM_UserName, RASCS_Disconnected,
+        RASEO_RemoteDefaultGateway, RASET_Broadband, RASFP_Ppp, RASNP_Ip, RASNP_Ipv6, RasDialW,
+        RasEnumConnectionsW, RasGetConnectStatusW, RasGetEntryPropertiesW, RasGetErrorStringW,
+        RasHangUpW, RasSetCredentialsW, RasSetEntryPropertiesW, HRASCONN, RASCONNSTATUSW, RASCONNW,
+        RASCREDENTIALSW, RASDIALPARAMSW, RASENTRYW,
     };
 
     use super::{classify, ErrKind};
@@ -95,19 +97,17 @@ mod win {
 
     /// 幂等创建/更新宽带拨号条目：PPPoE + WAN Miniport (PPPoE)。
     ///
-    /// `dwfNetProtocols` 必须含 `RASNP_Ip`；0 会让 RAS 排除 IP 协议族，PPPoE IPCP 无法协商 → 错误 720。
-    /// 同时必须含 `RASNP_Ipv6`（=8）：RAS 会把补集写入 pbk 的 `ExcludedProtocols`，
-    /// 只给 7 时得到 `ExcludedProtocols=8` → PPPoE 不协商 IPV6CP，链路永远没有 v6
-    /// （2026-09-23 真机验证：宿舍 PPPoE 本身支持 v6，置位后立刻拿到 RA 下发的全局地址 + ::/0，
-    /// 直连 ping/curl v6 均通；对照系统自带"宽带连接"条目为 `ExcludedProtocols=0`）。
-    /// `dwEncryptionType=ET_Require` 要求加密密码。
+    /// IPv4 和 IPv6 分别用于 IPCP 和 IPV6CP。Windows 可能因旧式 IPX/NetBEUI 标志返回 816。
+    /// PPPoE 会话是公网 IPv4 出口，须由 RAS 安装默认路由。
+    /// MPPE 数据加密按链路能力协商，避免本机不支持时拒绝拨号（741）。
     pub fn ensure_entry(pbk: &str, name: &str) -> Result<()> {
         let entry = RASENTRYW {
             dwSize: size_of::<RASENTRYW>() as u32,
+            dwfOptions: RASEO_RemoteDefaultGateway,
             dwType: RASET_Broadband,
             dwFramingProtocol: RASFP_Ppp,
-            dwfNetProtocols: RASNP_Ip | RASNP_Ipv6 | RASNP_Ipx | RASNP_NetBEUI,
-            dwEncryptionType: ET_Require,
+            dwfNetProtocols: RASNP_Ip | RASNP_Ipv6,
+            dwEncryptionType: ET_Optional,
             szDeviceType: wide("PPPoE", 17)
                 .try_into()
                 .expect("szDeviceType must be 17"),
@@ -117,23 +117,45 @@ mod win {
             ..RASENTRYW::default()
         };
 
-        let pbk = wide(pbk, pbk.len() + 1);
+        let pbk_buf = wide(pbk, pbk.len() + 1);
         let name_buf = wide(name, name.len() + 1);
-        let ret = unsafe {
-            RasSetEntryPropertiesW(as_pw(&pbk), as_pw(&name_buf), &entry, entry.dwSize, None, 0)
-        };
-        if ret != 0 {
-            // 816 = 地址已关联（端口被占用时更新条目会报此码），此时若 pbk 文件已存在且
-            // 参数符合预期则视为成功（端口释放后即可拨号），避免在 Dr.COM 在线时 install 失败。
-            if ret == 816 {
+        let pbk_ptr = as_pw(&pbk_buf);
+        let name_ptr = as_pw(&name_buf);
+        let ret =
+            unsafe { RasSetEntryPropertiesW(pbk_ptr, name_ptr, &entry, entry.dwSize, None, 0) };
+        if ret == 0 {
+            return Ok(());
+        }
+        // An update can keep a usable entry. A failed first install has none.
+        if ret == Rras::ERROR_FEATURE_DEPRECATED && Path::new(pbk).is_file() {
+            let mut existing = RASENTRYW {
+                dwSize: entry.dwSize,
+                ..RASENTRYW::default()
+            };
+            let mut size = existing.dwSize;
+            let read = unsafe {
+                RasGetEntryPropertiesW(
+                    pbk_ptr,
+                    name_ptr,
+                    Some(&mut existing),
+                    &mut size,
+                    None,
+                    None,
+                )
+            };
+            if read == 0
+                && existing.dwType == entry.dwType
+                && existing.dwEncryptionType == entry.dwEncryptionType
+                && existing.dwfOptions & entry.dwfOptions == entry.dwfOptions
+                && existing.dwfNetProtocols & entry.dwfNetProtocols == entry.dwfNetProtocols
+            {
                 log::warn!(
-                    "RasSetEntryPropertiesW returned 816 (port in use), treating as success (will dial after port released)"
+                    "RasSetEntryPropertiesW returned 816; keeping existing IPv4/IPv6 PPPoE entry"
                 );
                 return Ok(());
             }
-            return Err(ras_err("RasSetEntryPropertiesW", ret));
         }
-        Ok(())
+        Err(ras_err("RasSetEntryPropertiesW", ret))
     }
 
     /// 写入条目凭据（用户名 + 密码，存入凭据管理器）。
@@ -257,6 +279,12 @@ mod win {
         let pbk = wide(pbk, pbk.len() + 1);
         let ret = unsafe { RasDialW(None, as_pw(&pbk), &params, 0, None, &mut handle) };
         if ret != 0 {
+            // RAS can return a live handle even on failure. Release it before retrying.
+            if !handle.is_invalid() {
+                if let Err(error) = (RasSession { handle }).hangup() {
+                    log::warn!("Failed to release RAS handle after dial error {ret}: {error:#}");
+                }
+            }
             return Err(match classify(ret) {
                 ErrKind::Auth => RasError::Auth,
                 ErrKind::Transient => RasError::Other {
@@ -388,7 +416,7 @@ mod win {
         /// 挂断并等待 300ms 让系统释放句柄（重拨前必须）。
         pub fn hangup(&self) -> Result<()> {
             let ret = unsafe { RasHangUpW(self.handle) };
-            if ret != 0 && ret != Rras::ERROR_NO_CONNECTION {
+            if ![0, Rras::ERROR_NO_CONNECTION, ERROR_INVALID_HANDLE.0].contains(&ret) {
                 return Err(ras_err("RasHangUpW", ret));
             }
             sleep(Duration::from_millis(300));

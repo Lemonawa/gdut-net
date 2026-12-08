@@ -21,7 +21,7 @@ net start gdut-net                # 再次启动自动重拨成功
 
 | # | 标准 | 验证方法 |
 |---|---|---|
-| 1 | 全新 Win11：安装 → 自动拨号 → 断网自动重连 | 上面部署步骤；然后拔网线 10s 再插回（或 `rasdial gdut /disconnect`），日志应出现"判定掉线"→ 指数退避重拨 →"重拨成功，会话恢复"，全程无人工干预 |
+| 1 | 全新 Win11：安装 → 自动拨号 → 断网自动重连 | 拨号后用 `Get-NetRoute -InterfaceAlias gdut -DestinationPrefix 0.0.0.0/0` 确认可用的 IPv4 默认路由，保持有线 1 分钟并确认日志探测为 `Alive`。然后拔网线 10s 再插回（或 `rasdial gdut /disconnect`），确认服务自动恢复会话。 |
 | 2 | TUN/Tailscale 共存，重启后重拨成功 | 安装 Clash TUN（TUN 模式）与 Tailscale 并确认 `route print` 出现虚拟路由；`net stop gdut-net && net start gdut-net`，重拨应成功且不干扰 TUN 路由；重启整机后服务自启、会话自动恢复 |
 | 3 | 内存 <50MB / 24h 无泄漏 | 任务管理器观察 `gdut-net.exe`（服务进程）工作集 <50MB；挂机 24h 后工作集无明显增长（±5MB 内） |
 | 4 | 关心跳 72h 不掉线；开心跳现场验证 | `heartbeat.enabled=false` 挂机 72h，日志无"判定掉线"（或仅极少数且自动恢复）；需要验证兼容模式时 `enabled=true`，在**物理网卡**上核对端口 61440 出现 20s 周期 keepalive |
@@ -29,8 +29,7 @@ net start gdut-net                # 再次启动自动重拨成功
 
 ## 原生 IPv6（2026-09-23，v0.4.1）
 
-- 拨号条目：`C:\ProgramData\gdut-net\gdut.pbk` 的 `[gdut]` 段应为 `ExcludedProtocols=0`
-  （旧版本写成 `8` = 排除 `RASNP_Ipv6` → IPV6CP 不协商，链路永远没有 v6）。
+- 拨号条目：`C:\ProgramData\gdut-net\gdut.pbk` 的 `[gdut]` 段中，`ExcludedProtocols` 的 IPv4（4）和 IPv6（8）位均应为 0。旧协议位可为 1。
 - 拨号成功后：`Get-NetIPAddress -InterfaceAlias gdut -AddressFamily IPv6` 出现
   `PrefixOrigin=RouterAdvertisement` 的全局地址；`Get-NetRoute -AddressFamily IPv6 -DestinationPrefix ::/0`
   有 gdut 条目；`Get-NetConnectionProfile` 中 gdut 项 = `Internet/Internet`。

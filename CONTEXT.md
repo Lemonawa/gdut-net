@@ -126,7 +126,9 @@ setup 文件尾部追加 `[files][TOC][footer]` 的自定义容器：footer 24B�
 
 ### RAS / 拨号
 - `RasEnumConnectionsW` 缓冲元素 `dwSize` 必须预置 `sizeof(RASCONNW)`，否则 `632 ERROR_INVALID_SIZE`；pbk 比较用 `pbk_eq_ci`（大小写不敏感）。
-- `RasSetEntryPropertiesW` 返回 `816`（端口占用）视为成功（端口释放后可拨），勿当硬错。
+- `RasSetEntryPropertiesW` 的 `816` 是 `ERROR_FEATURE_DEPRECATED`。2026-12-08 现场对照：带 IPX/NetBEUI 标志时，产品目录和系统电话簿目录均返回 `816` 且没有条目。只启用 IPv4/IPv6 时两处都能创建。更新时遇到 `816`，仅在读回已有条目并确认支持 IPv4/IPv6 PPPoE 且数据加密设置匹配后继续，否则由安装事务回滚。
+- `741` 表示本地不支持连接要求的数据加密。PPPoE 使用 `ET_Optional`，支持时协商 MPPE。认证协议由 RAS 单独协商。`RasDialW` 失败后也可能返回非空句柄，重试前必须挂断，否则端口可能残留在拨号中（`756`）。
+- PPPoE 条目须显式置 `RASEO_RemoteDefaultGateway`，让 RAS 随会话安装 IPv4 默认路由。2026-12-08 现场拨号成功后，`gdut` 有 IPv4 地址及校园网 `10.0.0.0/8` 路由，缺少 `0.0.0.0/0`，绑定拨号口的公网探针连续失败并触发重拨。
 - 无载波拨号会把 PPPoE 端口卡在 dialing 态 → 之后所有拨号 `756`，重试无法清除（详见上文 Rules + link gate 设计）。
 - `service` 停止后进程可能残留致重装 `1073`；`service_run` 显式 `std::process::exit` 兜底；`install` 幂等（`1073` → `change_config`）。
 - PPPoE 条目必须置 `RASNP_Ipv6`（=8）：`RASENTRYW.dwfNetProtocols` 只给 `RASNP_Ip|RASNP_Ipx|RASNP_NetBEUI`（值 7）时，RAS 会把补集写进 pbk 的 `ExcludedProtocols=8`，IPV6CP 根本不协商 → 链路永远没有 v6。2026-09-23 真机实测：宿舍 PPPoE 本身**支持** v6，置位后立刻拿到 RA 全局地址 `240c:cd22::/64` + `::/0`（网关 = 对端 link-local），直连 ping/curl v6 全通，`Get-NetConnectionProfile` = Internet/Internet；系统自带"宽带连接"条目为 `ExcludedProtocols=0` 可作对照。`Ipv6PrioritizeRemote` 0/1 都能起（与结论无关）。
