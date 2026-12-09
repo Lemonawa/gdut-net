@@ -82,22 +82,31 @@ impl Reading {
         }
     }
 
+    pub fn timestamp_zh(self) -> Option<String> {
+        match self {
+            Self::Current(sample) => Some(format!("查询于 {}（北京时间）", sample.beijing_time())),
+            Self::Previous(sample) => {
+                Some(format!("上次查询 {}（北京时间）", sample.beijing_time()))
+            }
+            Self::Loading | Self::Unavailable => None,
+        }
+    }
+
+    pub fn fallback_zh(self) -> &'static str {
+        match self {
+            Self::Loading => "读取中…",
+            _ => "暂时无法读取",
+        }
+    }
+
     pub fn tooltip(self) -> String {
         match self {
-            Self::Current(sample) | Self::Previous(sample) => {
-                let time_label = if matches!(self, Self::Previous(_)) {
-                    "上次查询"
-                } else {
-                    "查询于"
-                };
-                format!(
-                    "全校出口上行 {}\n{time_label} {}（北京时间）",
-                    sample.rate(),
-                    sample.beijing_time()
-                )
-            }
-            Self::Loading => "全校出口上行 · 读取中…".into(),
-            Self::Unavailable => "全校出口上行 · 暂时无法读取".into(),
+            Self::Current(sample) | Self::Previous(sample) => format!(
+                "全校出口上行 {}\n{}",
+                sample.rate(),
+                self.timestamp_zh().unwrap_or_default()
+            ),
+            Self::Loading | Self::Unavailable => format!("全校出口上行 · {}", self.fallback_zh()),
         }
     }
 }
@@ -169,7 +178,12 @@ fn fetch(client: &mut Option<HttpClient>) -> Result<Sample> {
         Some(existing) => existing,
         None => client.insert(HttpClient::open()?),
     };
-    parse_sample(&http.post(body.as_bytes())?)
+    let sample = parse_sample(&http.post(body.as_bytes())?)?;
+    ensure!(
+        Reading::Current(sample).fresh_at(end) == Reading::Current(sample),
+        "Campus traffic sample is stale"
+    );
+    Ok(sample)
 }
 
 #[derive(Deserialize)]
@@ -319,7 +333,6 @@ impl HttpClient {
 
         let mut response = Vec::new();
         let mut chunk = [0_u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut read = 0;
             unsafe {
@@ -336,10 +349,6 @@ impl HttpClient {
             ensure!(
                 response.len() + read as usize <= MAX_BODY,
                 "Campus traffic response too large"
-            );
-            ensure!(
-                Instant::now() < deadline,
-                "Campus traffic response timed out"
             );
             response.extend_from_slice(&chunk[..read as usize]);
         }

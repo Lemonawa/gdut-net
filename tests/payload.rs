@@ -1,10 +1,19 @@
 use gdut_net::payload::{pack, unpack, validate_name, Entry, FOOTER_LEN, MAGIC};
 
-fn entries() -> Vec<(String, Vec<u8>)> {
+fn entries() -> Vec<Entry> {
     vec![
-        ("gdut-net.exe".to_string(), b"MZ fake exe".to_vec()),
-        ("说明.txt".to_string(), "中文说明".as_bytes().to_vec()),
-        ("status.bat".to_string(), b"@echo off\r\n".to_vec()),
+        Entry {
+            name: "gdut-net.exe".to_string(),
+            data: b"MZ fake exe".to_vec(),
+        },
+        Entry {
+            name: "说明.txt".to_string(),
+            data: "中文说明".as_bytes().to_vec(),
+        },
+        Entry {
+            name: "status.bat".to_string(),
+            data: b"@echo off\r\n".to_vec(),
+        },
     ]
 }
 
@@ -39,20 +48,15 @@ fn corrupted_data_fails_checksum() {
 
 #[test]
 fn magic_in_footer_but_truncated_toc_is_error() {
-    let setup = b"MZ setup".to_vec();
-    let mut packed = pack(&setup, &entries()).unwrap();
-    packed.truncate(setup.len() + 4); // magic bytes survive? no: crop from end
-                                      // rebuild: keep magic at end manually
-    let mut fake = setup.clone();
+    let mut fake = b"MZ setup".to_vec();
     fake.extend_from_slice(MAGIC);
     fake.extend_from_slice(&[0u8; FOOTER_LEN - 8]);
     assert!(unpack(&fake).is_err());
-    let _ = packed;
 }
 
 #[test]
 fn validate_name_rejects_separators_and_dotdot() {
-    for bad in ["", "a/b", "a\\b", "..", "../x", "C:evil"] {
+    for bad in ["", ".", "a/b", "a\\b", "..", "../x", "C:evil"] {
         assert!(validate_name(bad).is_err(), "accepted {bad:?}");
     }
     for good in ["status.bat", "说明.txt", "a-b_c.d"] {
@@ -63,8 +67,14 @@ fn validate_name_rejects_separators_and_dotdot() {
 #[test]
 fn duplicate_names_rejected() {
     let e = vec![
-        ("a.txt".to_string(), vec![1]),
-        ("a.txt".to_string(), vec![2]),
+        Entry {
+            name: "a.txt".to_string(),
+            data: vec![1],
+        },
+        Entry {
+            name: "a.txt".to_string(),
+            data: vec![2],
+        },
     ];
     assert!(pack(b"MZ", &e).is_err());
 }

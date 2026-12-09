@@ -9,7 +9,6 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONWARNING, MESS
 use crate::win32::wide;
 
 pub mod silent;
-mod transaction;
 pub mod ui;
 pub mod work;
 
@@ -133,15 +132,13 @@ fn elevate_self_and_maybe_wait(raw: &[String], wait: bool) -> Result<()> {
     let params_w = wide(&params);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: if wait { SEE_MASK_NOCLOSEPROCESS } else { 0 },
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(exe_w.as_ptr()),
         lpParameters: PCWSTR(params_w.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // windows 0.62：ShellExecuteExW 返回 Result<()>（内部包 BOOL），用户拒绝 UAC 时为 ERROR_CANCELLED；
-    // 用标记错误让 GUI 弹窗区分"取消"与其他失败。
     if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
         if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
             return Err(anyhow::Error::new(UacDeclined));
@@ -155,11 +152,12 @@ fn elevate_self_and_maybe_wait(raw: &[String], wait: bool) -> Result<()> {
         };
         unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
         let mut code = 1u32;
-        unsafe { GetExitCodeProcess(info.hProcess, &mut code) }
-            .context("GetExitCodeProcess failed")?;
+        let query = unsafe { GetExitCodeProcess(info.hProcess, &mut code) }
+            .context("GetExitCodeProcess failed");
         unsafe {
             let _ = CloseHandle(info.hProcess);
         }
+        query?;
         if code != 0 {
             bail!("Elevated setup failed with exit code {code}");
         }

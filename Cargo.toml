@@ -1,6 +1,6 @@
 [package]
 name = "gdut-net"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 license = "WTFPL"
 
@@ -28,7 +28,6 @@ md-5 = "0.11"
 sha1 = "0.11"
 md4 = "0.11"
 rand = "0.10"
-socket2 = "0.6"
 tokio-util = "0.7"
 sha2 = "0.11"
 
@@ -37,10 +36,10 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 rpassword = "7.3"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 winit = { version = "0.30", default-features = false }
-webview2-com = "0.38.2"
-windows-webview = { package = "windows", version = "0.61", features = [
+webview2-com = "0.39"
+windows-webview = { package = "windows", version = "0.62", features = [
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_UI_WindowsAndMessaging",
@@ -63,7 +62,6 @@ windows = { version = "0.101", features = [
   "Win32_System_EventLog",
   "Win32_System_LibraryLoader",
   "Win32_System_Services",
-  "Win32_System_Memory",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
@@ -71,7 +69,7 @@ windows = { version = "0.101", features = [
 windows-service = "0.8"
 tauri-winrt-notification = "0.8"
 # Windows tray only; GTK/libxdo defaults pull in unused Linux dependencies.
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 
 [profile.release]
 opt-level = "z"

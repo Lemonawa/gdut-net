@@ -1,8 +1,5 @@
 use std::net::Ipv4Addr;
 
-#[cfg(windows)]
-use anyhow::Result;
-
 const VIRTUAL_KEYWORDS: &[&str] = &[
     "wintun",
     "tun",
@@ -40,6 +37,7 @@ mod win {
 
     use anyhow::{anyhow, Result};
     use windows::core::PWSTR;
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IF_TYPE_ETHERNET_CSMACD,
         IF_TYPE_IEEE80211, IF_TYPE_PPP, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_GATEWAY_ADDRESS_LH,
@@ -50,18 +48,14 @@ mod win {
 
     use super::AdapterInfo;
 
-    /// GetAdaptersAddresses 两次调用法取出的单个适配器原始信息。
-    pub(super) struct RawAdapter {
-        pub name: String,
-        pub desc: String,
-        pub ipv4: Option<Ipv4Addr>,
-        pub gateway: Option<Ipv4Addr>,
-        pub ifindex: u32,
-        pub oper_up: bool,
+    struct RawAdapter {
+        name: String,
+        desc: String,
+        ipv4: Option<Ipv4Addr>,
+        gateway: Option<Ipv4Addr>,
+        ifindex: u32,
+        oper_up: bool,
     }
-
-    /// 未启用 is_virtual 过滤前的选择条件（按 IfType/OperStatus 等）。
-    pub(super) type Selector = dyn Fn(&IP_ADAPTER_ADDRESSES_LH) -> bool;
 
     fn pwstr_to_string(p: PWSTR) -> String {
         if p.0.is_null() {
@@ -71,16 +65,12 @@ mod win {
         }
     }
 
-    /// 从 SOCKET_ADDRESS 中取 IPv4，仅接受 AF_INET。
     fn sockaddr_ipv4(sa: &SOCKET_ADDRESS) -> Option<Ipv4Addr> {
         if sa.lpSockaddr.is_null() || sa.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 {
             return None;
         }
         let sa_in = unsafe { &*(sa.lpSockaddr as *const SOCKADDR_IN) };
-        if sa_in.sin_family != AF_INET {
-            return None;
-        }
-        Some(sa_in.sin_addr.into())
+        (sa_in.sin_family == AF_INET).then(|| sa_in.sin_addr.into())
     }
 
     fn unicast_ipv4(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
@@ -105,10 +95,10 @@ mod win {
         None
     }
 
-    /// GetAdaptersAddresses 两次调用法：先探缓冲区大小再正式取。
-    pub(super) fn adapters(selector: &Selector) -> Result<Vec<RawAdapter>> {
+    /// GetAdaptersAddresses 两次调用法：使用 8 字节对齐缓冲（u64）。
+    fn adapters(selector: impl Fn(&IP_ADAPTER_ADDRESSES_LH) -> bool) -> Result<Vec<RawAdapter>> {
         let mut size: u32 = 15 * 1024;
-        let mut buf: Vec<u8> = vec![0; size as usize];
+        let mut buf: Vec<u64> = vec![0; (size as usize).div_ceil(size_of::<u64>())];
         let mut ret = unsafe {
             GetAdaptersAddresses(
                 AF_INET.0 as u32,
@@ -118,8 +108,8 @@ mod win {
                 &mut size,
             )
         };
-        if ret == windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW.0 {
-            buf = vec![0; size as usize];
+        if ret == ERROR_BUFFER_OVERFLOW.0 {
+            buf = vec![0; (size as usize).div_ceil(size_of::<u64>())];
             ret = unsafe {
                 GetAdaptersAddresses(
                     AF_INET.0 as u32,
@@ -132,6 +122,9 @@ mod win {
         }
         if ret != 0 {
             return Err(anyhow!("GetAdaptersAddresses failed: error {ret}"));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
         }
 
         let mut out = Vec::new();
@@ -153,60 +146,37 @@ mod win {
         Ok(out)
     }
 
-    /// 物理以太网：IF_TYPE_ETHERNET_CSMACD + OperStatus Up + 非虚拟，优先有网关者。
-    pub(super) fn physical_adapter() -> Result<AdapterInfo> {
-        let selector = |a: &IP_ADAPTER_ADDRESSES_LH| {
-            a.IfType == IF_TYPE_ETHERNET_CSMACD && a.OperStatus == IfOperStatusUp
-        };
-        let mut candidates: Vec<AdapterInfo> = adapters(&selector)?
-            .into_iter()
-            .filter(|a| !super::is_virtual(&a.name) && !super::is_virtual(&a.desc))
-            .filter_map(|a| {
-                a.ipv4.map(|ipv4| AdapterInfo {
-                    name: a.name,
-                    ipv4,
-                    gateway: a.gateway,
-                    ifindex: a.ifindex,
+    fn best_non_virtual(if_type: u32) -> Result<Option<AdapterInfo>> {
+        let mut candidates: Vec<AdapterInfo> =
+            adapters(|a| a.IfType == if_type && a.OperStatus == IfOperStatusUp)?
+                .into_iter()
+                .filter(|a| !super::is_virtual(&a.name) && !super::is_virtual(&a.desc))
+                .filter_map(|a| {
+                    a.ipv4.map(|ipv4| AdapterInfo {
+                        name: a.name,
+                        ipv4,
+                        gateway: a.gateway,
+                        ifindex: a.ifindex,
+                    })
                 })
-            })
-            .collect();
-        // 稳定排序：有网关者排前，同序保持原链表顺序
+                .collect();
+        // 稳定排序：有网关者排前。
         candidates.sort_by_key(|a| a.gateway.is_none());
-        candidates
-            .into_iter()
-            .next()
+        Ok(candidates.into_iter().next())
+    }
+
+    /// 找拨号应绑定的物理以太网适配器（Up + 非虚拟 + 有 IPv4，有网关优先）。
+    pub fn physical_adapter() -> Result<AdapterInfo> {
+        best_non_virtual(IF_TYPE_ETHERNET_CSMACD)?
             .ok_or_else(|| anyhow!("No usable physical Ethernet adapter found"))
     }
 
-    /// PPPoE 会话适配器（IF_TYPE_PPP）的 IPv4。
-    pub(super) fn ppp_adapter_ip() -> Option<Ipv4Addr> {
-        let selector = |a: &IP_ADAPTER_ADDRESSES_LH| a.IfType == IF_TYPE_PPP;
-        adapters(&selector).ok()?.into_iter().find_map(|a| a.ipv4)
-    }
-
-    /// PPPoE 会话适配器完整信息（探测应绑会话口：校园网隔离 DHCP 口与 PPP 口）。
-    pub(super) fn ppp_adapter() -> Option<AdapterInfo> {
-        let selector = |a: &IP_ADAPTER_ADDRESSES_LH| a.IfType == IF_TYPE_PPP;
-        adapters(&selector).ok()?.into_iter().find_map(|a| {
-            a.ipv4.map(|ipv4| AdapterInfo {
-                name: a.name,
-                ipv4,
-                gateway: a.gateway,
-                ifindex: a.ifindex,
-            })
-        })
-    }
-
-    /// WLAN 适配器（IF_TYPE_IEEE80211 + OperStatus Up + 有 IPv4，非虚拟），有网关者优先。
-    pub(super) fn wlan_adapter() -> Option<AdapterInfo> {
-        let selector = |a: &IP_ADAPTER_ADDRESSES_LH| {
-            a.IfType == IF_TYPE_IEEE80211 && a.OperStatus == IfOperStatusUp
-        };
-        let mut candidates: Vec<AdapterInfo> = adapters(&selector)
+    /// 取 PPPoE 会话适配器完整信息（探测绑定用）。
+    pub fn ppp_adapter() -> Option<AdapterInfo> {
+        adapters(|a| a.IfType == IF_TYPE_PPP)
             .ok()?
             .into_iter()
-            .filter(|a| !super::is_virtual(&a.name) && !super::is_virtual(&a.desc))
-            .filter_map(|a| {
+            .find_map(|a| {
                 a.ipv4.map(|ipv4| AdapterInfo {
                     name: a.name,
                     ipv4,
@@ -214,17 +184,21 @@ mod win {
                     ifindex: a.ifindex,
                 })
             })
-            .collect();
-        candidates.sort_by_key(|a| a.gateway.is_none());
-        candidates.into_iter().next()
     }
 
-    /// 以太网链路态：`None` = 没有任何非虚拟以太网卡（无法判断，调用方不应据此禁拨）；
-    /// `Some(false)` = 有网卡但全部 link down（拔线）；`Some(true)` = 至少一张 Up。
-    /// 与 physical_adapter() 区别：不要求已有 IPv4（DHCP 前的 link up 也算）。
-    pub(super) fn ethernet_link_up() -> Option<bool> {
-        let selector = |a: &IP_ADAPTER_ADDRESSES_LH| a.IfType == IF_TYPE_ETHERNET_CSMACD;
-        let list = adapters(&selector).ok()?;
+    /// 取 PPPoE 会话适配器的 IPv4（拨号成功后）。
+    pub fn ppp_adapter_ip() -> Option<Ipv4Addr> {
+        ppp_adapter().map(|a| a.ipv4)
+    }
+
+    /// 取 WLAN 适配器（Up + 非虚拟 + 有 IPv4，有网关优先）。
+    pub fn wlan_adapter() -> Option<AdapterInfo> {
+        best_non_virtual(IF_TYPE_IEEE80211).ok().flatten()
+    }
+
+    /// 以太网链路态：`None` = 无非虚拟以太网卡；`Some(true)` = 至少一张 link up；`Some(false)` = 全部 link down。
+    pub fn ethernet_link_up() -> Option<bool> {
+        let list = adapters(|a| a.IfType == IF_TYPE_ETHERNET_CSMACD).ok()?;
         let mut found = false;
         let mut up = false;
         for a in list {
@@ -236,43 +210,12 @@ mod win {
                 up = true;
             }
         }
-        if found {
-            Some(up)
-        } else {
-            None
-        }
+        found.then_some(up)
     }
 }
 
-/// 找拨号应绑定的物理以太网适配器。
 #[cfg(windows)]
-pub fn physical_adapter() -> Result<AdapterInfo> {
-    win::physical_adapter()
-}
-
-/// 取 PPPoE 会话适配器的 IPv4（拨号成功后）。
-#[cfg(windows)]
-pub fn ppp_adapter_ip() -> Option<Ipv4Addr> {
-    win::ppp_adapter_ip()
-}
-
-/// 取 PPPoE 会话适配器完整信息（探测绑定用）。
-#[cfg(windows)]
-pub fn ppp_adapter() -> Option<AdapterInfo> {
-    win::ppp_adapter()
-}
-
-/// 取 WLAN 适配器（无线接管的探测/心跳绑定目标）。
-#[cfg(windows)]
-pub fn wlan_adapter() -> Option<AdapterInfo> {
-    win::wlan_adapter()
-}
-
-/// 以太网链路态：`None` = 无非虚拟以太网卡；`Some(bool)` = 存在且是否全部 link up。
-#[cfg(windows)]
-pub fn ethernet_link_up() -> Option<bool> {
-    win::ethernet_link_up()
-}
+pub use win::{ethernet_link_up, physical_adapter, ppp_adapter, ppp_adapter_ip, wlan_adapter};
 
 #[cfg(test)]
 mod tests {

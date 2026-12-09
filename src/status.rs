@@ -163,6 +163,15 @@ pub fn wphase_en(phase: WPhase) -> &'static str {
     }
 }
 
+/// 心跳中文（GUI 侧）。
+pub fn heartbeat_zh(h: &HeartbeatStatus) -> String {
+    match h {
+        HeartbeatStatus::Off => "关闭".to_string(),
+        HeartbeatStatus::Running => "运行中".to_string(),
+        HeartbeatStatus::Error(e) => format!("错误（{e}）"),
+    }
+}
+
 /// 心跳英文（CLI `status`；逐字冻结）。
 pub fn heartbeat_en(h: &HeartbeatStatus) -> String {
     match h {
@@ -172,11 +181,29 @@ pub fn heartbeat_en(h: &HeartbeatStatus) -> String {
     }
 }
 
+/// 模式中文（托盘菜单与日常窗口共用）。
+pub fn mode_zh(m: NetMode) -> &'static str {
+    match m {
+        NetMode::WiredExclusive => "有线优先（自动无线接管）",
+        NetMode::WiredPlusStandby => "有线 + 无线备用",
+    }
+}
+
 /// 模式英文（CLI `status` 与模式确认；逐字冻结）。
 pub fn mode_en(m: NetMode) -> &'static str {
     match m {
         NetMode::WiredExclusive => "Wired only (auto wireless takeover)",
         NetMode::WiredPlusStandby => "Wired + wireless standby",
+    }
+}
+
+/// 无线链路中文（相位 + IP / 错误后缀）。
+pub fn wireless_zh(w: &WirelessSnapshot) -> String {
+    let phase = wphase_zh(w.phase);
+    match (&w.ip, &w.last_error) {
+        (Some(ip), _) => format!("{phase} {ip}"),
+        (None, Some(e)) => format!("{phase}（{e}）"),
+        _ => phase.to_string(),
     }
 }
 

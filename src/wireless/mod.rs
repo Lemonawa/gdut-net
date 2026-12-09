@@ -63,7 +63,6 @@ pub struct Brain {
     unhealthy_since: Option<u64>,
     healthy_since: Option<u64>,
     last_probe_at: Option<u64>,
-    auth_busy: bool,
     auth_fail_count: u32,
     next_auth_at: Option<u64>,
     last_error: Option<String>,
@@ -85,7 +84,6 @@ impl Brain {
             unhealthy_since: None,
             healthy_since: None,
             last_probe_at: None,
-            auth_busy: false,
             auth_fail_count: 0,
             next_auth_at: None,
             last_error: None,
@@ -109,7 +107,6 @@ impl Brain {
     }
 
     pub fn on_auth(&mut self, ok: bool, msg: &str, now: u64) {
-        self.auth_busy = false;
         if ok {
             self.phase = WPhase::Online;
             self.auth_fail_count = 0;
@@ -142,7 +139,9 @@ impl Brain {
                 if w.eth_link_up && w.wired_connected {
                     self.unhealthy_since = None;
                     let since = *self.healthy_since.get_or_insert(w.now);
-                    if w.now - since >= self.release_after && self.phase != WPhase::Off {
+                    if w.now.saturating_sub(since) >= self.release_after
+                        && self.phase != WPhase::Off
+                    {
                         self.reset_off();
                         return Action::Disassociate;
                     }
@@ -150,14 +149,10 @@ impl Brain {
                 } else {
                     self.healthy_since = None;
                     let since = *self.unhealthy_since.get_or_insert(w.now);
-                    let debounced = w.now - since >= self.takeover_after;
+                    let debounced = w.now.saturating_sub(since) >= self.takeover_after;
                     match self.phase {
                         WPhase::Off if debounced => self.start_join(),
                         WPhase::Off => Action::None,
-                        WPhase::Error if self.next_auth_at.is_none_or(|t| w.now >= t) => {
-                            self.start_join()
-                        }
-                        WPhase::Error => Action::None,
                         _ => self.keep_wireless(w),
                     }
                 }
@@ -174,31 +169,19 @@ impl Brain {
             WPhase::Joining => {
                 if w.wlan_associated && w.wlan_ip {
                     self.phase = WPhase::Authing;
-                    self.auth_busy = true;
                     self.next_auth_at = None;
                     Action::PortalAuth
                 } else {
                     Action::None
                 }
             }
-            WPhase::Authing => {
-                if !self.auth_busy && self.next_auth_at.is_none_or(|t| w.now >= t) {
-                    self.auth_busy = true;
-                    Action::PortalAuth
-                } else {
-                    Action::None
-                }
-            }
+            WPhase::Authing => Action::None,
             WPhase::Online => {
                 if w.probe == Some(ProbeVerdict::Kicked) {
                     self.phase = WPhase::Authing;
-                    self.auth_busy = true;
                     self.next_auth_at = None;
                     return Action::PortalAuth;
                 }
-                // 关联在但适配器层面无 IP（探测结论之外的自愈路径：探测
-                // verdict 可能抖动，IP 缺失是确定性事实）→ 重走 Joining，
-                // 由 60s join 超时兜底。
                 if !w.wlan_associated || !w.wlan_ip {
                     return self.start_join();
                 }
@@ -207,7 +190,7 @@ impl Brain {
                         self.last_probe_at = Some(w.now);
                         Action::ProbeNow
                     }
-                    Some(t) if w.now - t >= self.probe_interval => {
+                    Some(t) if w.now.saturating_sub(t) >= self.probe_interval => {
                         self.last_probe_at = Some(w.now);
                         Action::ProbeNow
                     }
@@ -219,7 +202,6 @@ impl Brain {
 
     fn start_join(&mut self) -> Action {
         self.phase = WPhase::Joining;
-        self.auth_busy = false;
         self.next_auth_at = None;
         self.last_error = None;
         Action::Associate
@@ -227,7 +209,7 @@ impl Brain {
 
     fn reset_off(&mut self) {
         self.phase = WPhase::Off;
-        self.auth_busy = false;
+        self.auth_fail_count = 0;
         self.next_auth_at = None;
         self.last_error = None;
         self.last_probe_at = None;

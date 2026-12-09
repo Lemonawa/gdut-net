@@ -286,12 +286,11 @@ mod win {
         req: InstallRequest,
         prev: &PrevService,
     ) -> Result<InstallOutcome, InstallFailure> {
-        let cfg_path = req.cfg_path.clone();
         match install_core(req) {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 log::error!("Install failed (rolling back): {error:#}");
-                let rollback = rollback_install(prev, &cfg_path);
+                let rollback = rollback_install(prev);
                 Err(InstallFailure { error, rollback })
             }
         }
@@ -339,10 +338,8 @@ mod win {
     }
 
     /// Restore the exact previous service command/start type and running state,
-    /// or delete a newly created service. The config path remains in the public
-    /// signature for existing callers; the saved command is authoritative.
-    /// Unknown is retained for reporting callers; installers reject it before writes.
-    pub fn rollback_install(prev: &PrevService, _cfg_path: &Path) -> RollbackOutcome {
+    /// or delete a newly created service.
+    pub fn rollback_install(prev: &PrevService) -> RollbackOutcome {
         match prev {
             PrevService::Unknown => {
                 log::warn!(
@@ -354,7 +351,9 @@ mod win {
                         log::error!(
                             "Rollback left registration untouched but service start failed: {e:#}"
                         );
-                        RollbackOutcome::Failed(format!("服务注册未改动，但启动失败：{e:#}"))
+                        RollbackOutcome::Failed(format!(
+                            "Service registration untouched, but failed to start service: {e:#}"
+                        ))
                     }
                 }
             }
@@ -413,14 +412,12 @@ mod win {
                 ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
             )
             .ok()?;
-        let running = svc
-            .query_status()
-            .map(|s| matches!(s.current_state, ServiceState::Running))
-            .unwrap_or(false);
-        let start_type = svc
-            .query_config()
-            .map(|c| c.start_type.to_raw())
-            .unwrap_or(crate::home_mode::START_AUTO);
+        let status = svc.query_status().ok()?;
+        let running = matches!(
+            status.current_state,
+            ServiceState::Running | ServiceState::StartPending
+        );
+        let start_type = svc.query_config().ok()?.start_type.to_raw();
         Some(crate::home_mode::tray_should_exit(start_type, running))
     }
 
@@ -518,13 +515,7 @@ mod win {
             ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
         let service = match manager.open_service(SERVICE_NAME, service_access) {
             Ok(service) => {
-                if service.query_status()?.current_state != ServiceState::Stopped {
-                    // stop 失败不中断：wait_stopped 兜底判定真实状态。
-                    if let Err(e) = service.stop() {
-                        log::warn!("Service stop request failed (polling status): {e}");
-                    }
-                    wait_stopped(&service)?;
-                }
+                stop_and_wait(&service, STOP_TIMEOUT)?;
                 service.delete().context("Failed to delete service")?;
                 Step::Done
             }
@@ -549,11 +540,7 @@ mod win {
             Ok(()) => Step::Done,
             Err(e) => Step::Failed(e.to_string()),
         };
-        // shell 集成清理：快捷方式与卸载键一起移除；失败仅告警（老机器没有集成，
-        // remove_shell_integration 本身对缺失键/目录已幂等）。
-        if let Err(e) = crate::shell::remove_shell_integration() {
-            log::warn!("Failed to remove shell integration (ignored): {e:#}");
-        }
+        crate::shell::remove_shell_integration();
 
         let purge = if purge {
             let dir = program_data_dir(cfg_path);
@@ -577,7 +564,7 @@ mod win {
         })
     }
 
-    /// 停止服务；未安装时 no-op。超时未停稳报错（调用方决定是否回滚）。
+    /// 停止服务；未安装时 no-op。超时或权限异常报错。
     pub fn stop_service(timeout: Duration) -> Result<()> {
         let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .context("Failed to connect to service manager")?;
@@ -586,20 +573,14 @@ mod win {
             ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
         ) {
             Ok(s) => s,
-            Err(_) => return Ok(()), // 未安装
-        };
-        if svc.query_status()?.current_state == ServiceState::Stopped {
-            return Ok(());
-        }
-        let _ = svc.stop();
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if svc.query_status()?.current_state == ServiceState::Stopped {
+            Err(windows_service::Error::Winapi(e))
+                if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
+            {
                 return Ok(());
             }
-            sleep(Duration::from_millis(250));
-        }
-        bail!("Service did not stop within {:?}", timeout)
+            Err(e) => return Err(anyhow!("Failed to open service to stop: {e}")),
+        };
+        stop_and_wait(&svc, timeout)
     }
 
     /// 启动服务；未安装时报错（setup / GUI 的"启动服务"按钮用）。
@@ -676,6 +657,7 @@ mod win {
             ServiceState::StartPending,
             0,
             Duration::from_secs(5),
+            0,
         ))?;
 
         let cfg_path = std::env::args()
@@ -683,27 +665,22 @@ mod win {
             .and_then(|i| std::env::args().nth(i + 1))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(crate::paths::CONFIG_PATH));
-        // logger 此刻尚未安装，log::error! 会静默 no-op：失败必须先
-        // eprintln! 兜底，再报 Stopped 退出，给 SCM 与用户留诊断。
         let cfg = match Config::load(&cfg_path) {
             Ok(cfg) => cfg,
             Err(e) => {
                 let ctx = anyhow::anyhow!(e)
                     .context(format!("Failed to load config: {}", cfg_path.display()));
                 eprintln!("gdut-net: {ctx:#}");
-                report_stopped(&status_handle)?;
+                report_stopped(&status_handle, 1);
                 return Err(ctx);
             }
         };
 
-        // 日志尽早初始化（配置加载后立即可用）；LoggerHandle 必须持有到
-        // 进程退出（Drop 会 flush 并关闭 FileLogWriter），服务进程无优雅
-        // drop 时机需求（Stopped 上报后即退出，OS 回收），forget 保活。
         let log_guard = match crate::logging::init_service_logging(&cfg.log) {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("gdut-net: failed to init file logging: {e:#}");
-                report_stopped(&status_handle)?;
+                report_stopped(&status_handle, 1);
                 return Err(e).context("Failed to init file logging");
             }
         };
@@ -718,26 +695,33 @@ mod win {
             ServiceState::Running,
             0,
             Duration::from_secs(0),
+            0,
         ))?;
 
         let result = crate::runtime::start_all(cfg, cfg_path, token);
 
-        report_stopped(&status_handle)?;
+        report_stopped(&status_handle, if result.is_ok() { 0 } else { 1 });
         result
     }
 
-    /// 上报 Stopped（尽力而为：上报失败不影响原错误上抛）。
-    fn report_stopped(status_handle: &ServiceStatusHandle) -> Result<()> {
-        status_handle
-            .set_service_status(service_status(
-                ServiceState::Stopped,
-                0,
-                Duration::from_secs(0),
-            ))
-            .context("Failed to report Stopped status")
+    /// 上报 Stopped（尽力而为：上报失败不影响原错误上抛；非零退出码触发 SCM 失败恢复）。
+    fn report_stopped(status_handle: &ServiceStatusHandle, exit_code: u32) {
+        if let Err(e) = status_handle.set_service_status(service_status(
+            ServiceState::Stopped,
+            0,
+            Duration::from_secs(0),
+            exit_code,
+        )) {
+            eprintln!("gdut-net: failed to report Stopped status: {e}");
+        }
     }
 
-    fn service_status(state: ServiceState, checkpoint: u32, wait_hint: Duration) -> ServiceStatus {
+    fn service_status(
+        state: ServiceState,
+        checkpoint: u32,
+        wait_hint: Duration,
+        exit_code: u32,
+    ) -> ServiceStatus {
         ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
@@ -747,7 +731,7 @@ mod win {
                 }
                 _ => ServiceControlAccept::empty(),
             },
-            exit_code: windows_service::service::ServiceExitCode::Win32(0),
+            exit_code: windows_service::service::ServiceExitCode::Win32(exit_code),
             checkpoint,
             wait_hint,
             process_id: None,
@@ -821,13 +805,7 @@ mod win {
                             | ServiceAccess::STOP,
                     )
                     .context("Service already exists, failed to open")?;
-                let _ = existing.stop();
-                for _ in 0..20 {
-                    if existing.query_status()?.current_state == ServiceState::Stopped {
-                        break;
-                    }
-                    sleep(Duration::from_millis(500));
-                }
+                let _ = stop_and_wait(&existing, STOP_TIMEOUT);
                 existing
                     .change_config(&info)
                     .context("Service already exists, failed to update config")?;
@@ -887,9 +865,13 @@ mod win {
     fn set_recovery_actions() -> Result<()> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .context("Failed to connect to service manager")?;
+        // Windows requires SERVICE_START alongside SERVICE_CHANGE_CONFIG for SC_ACTION_RESTART.
         let service = manager
-            .open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG)
-            .context("Failed to open service for CHANGE_CONFIG")?;
+            .open_service(
+                SERVICE_NAME,
+                ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+            )
+            .context("Failed to open service for CHANGE_CONFIG|START")?;
         service
             .update_failure_actions(ServiceFailureActions {
                 reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(
@@ -913,20 +895,27 @@ mod win {
                 ]),
             })
             .context("Failed to update service failure actions")?;
+        service
+            .set_failure_actions_on_non_crash_failures(true)
+            .context("Failed to enable failure actions on non-crash failures")?;
         Ok(())
     }
 
-    fn wait_stopped(service: &windows_service::service::Service) -> Result<()> {
-        let start = Instant::now();
-        loop {
+    fn stop_and_wait(service: &windows_service::service::Service, timeout: Duration) -> Result<()> {
+        if service.query_status()?.current_state == ServiceState::Stopped {
+            return Ok(());
+        }
+        if let Err(e) = service.stop() {
+            log::warn!("Service stop request failed (polling status): {e}");
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
             if service.query_status()?.current_state == ServiceState::Stopped {
                 return Ok(());
             }
-            if start.elapsed() >= STOP_TIMEOUT {
-                bail!("Timed out waiting for service to stop (10s); service may be marked for deletion, will take effect after reboot");
-            }
-            sleep(Duration::from_millis(500));
+            sleep(Duration::from_millis(250));
         }
+        bail!("Service did not stop within {timeout:?}")
     }
 
     /// ProgramData 根：配置路径的上级目录（缺省 `crate::paths::DATA_DIR`）。

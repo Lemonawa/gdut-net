@@ -14,7 +14,7 @@ mod win {
     use anyhow::Result;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::{broadcast, mpsc, watch};
     use tokio_util::sync::CancellationToken;
 
     use windows::core::PCWSTR;
@@ -32,11 +32,12 @@ mod win {
     async fn serve_client(
         mut pipe: NamedPipeServer,
         mut snapshot_rx: watch::Receiver<StateSnapshot>,
+        mut notify_rx: broadcast::Receiver<(String, String)>,
         cmd_tx: mpsc::Sender<Command>,
     ) {
-        // 连接即推当前快照（客户端 connect 后第一个 next_snapshot 立即返回）。
+        // 连接即推当前快照，并标记已读，避免紧接着的 changed() 立即重复发送同一帧。
         {
-            let snap = snapshot_rx.borrow().clone();
+            let snap = snapshot_rx.borrow_and_update().clone();
             let frame = encode_frame(&ServerMsg::State { state: snap });
             if pipe.write_all(&frame).await.is_err() {
                 return;
@@ -51,10 +52,22 @@ mod win {
                     if changed.is_err() {
                         break;
                     }
-                    let snap = snapshot_rx.borrow().clone();
+                    let snap = snapshot_rx.borrow_and_update().clone();
                     let frame = encode_frame(&ServerMsg::State { state: snap });
                     if pipe.write_all(&frame).await.is_err() {
                         break;
+                    }
+                }
+                notice = notify_rx.recv() => {
+                    match notice {
+                        Ok((title, body)) => {
+                            let frame = encode_frame(&ServerMsg::Notify { title, body });
+                            if pipe.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 read = pipe.read(&mut buf) => {
@@ -151,6 +164,7 @@ mod win {
     /// `stop` 取消后退出（进行中的连接随 snapshot_rx 关闭自然终止）。
     pub fn spawn_server(
         snapshot_rx: watch::Receiver<StateSnapshot>,
+        notify_tx: broadcast::Sender<(String, String)>,
         cmd_tx: mpsc::Sender<Command>,
         stop: CancellationToken,
     ) {
@@ -171,7 +185,8 @@ mod win {
                     }
                 };
                 let snapshot_rx = snapshot_rx.clone();
-                tokio::spawn(serve_client(pipe, snapshot_rx, cmd_tx.clone()));
+                let notify_rx = notify_tx.subscribe();
+                tokio::spawn(serve_client(pipe, snapshot_rx, notify_rx, cmd_tx.clone()));
             }
             log::info!("IPC server exiting");
         });

@@ -14,7 +14,7 @@ pub mod reg {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, KEY_WRITE, REG_DWORD,
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
@@ -78,6 +78,12 @@ pub mod reg {
     pub fn set_string(root: HKEY, subkey: &str, name: Option<&str>, value: &str) -> Result<()> {
         let bytes: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
         set_value(root, subkey, name, REG_SZ, &bytes)
+    }
+
+    /// 建/开键后写一个 REG_EXPAND_SZ。
+    pub fn set_expand_string(root: HKEY, subkey: &str, name: &str, value: &str) -> Result<()> {
+        let bytes: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
+        set_value(root, subkey, Some(name), REG_EXPAND_SZ, &bytes)
     }
 
     /// 写一个 REG_DWORD。

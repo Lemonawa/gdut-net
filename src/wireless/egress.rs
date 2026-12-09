@@ -15,26 +15,6 @@ pub struct WlanEndpoint {
     pub ifindex: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteChange {
-    Add {
-        dest: Ipv4Addr,
-        gateway: Ipv4Addr,
-        ifindex: u32,
-    },
-    Delete {
-        dest: Ipv4Addr,
-        gateway: Ipv4Addr,
-        ifindex: u32,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MetricChange {
-    pub ifindex: u32,
-    pub metric: u32,
-}
-
 /// Wireless Egress 的可测试 adapter seam。
 pub trait EgressOps {
     fn add_route(&mut self, dest: Ipv4Addr, gateway: Ipv4Addr, ifindex: u32) -> anyhow::Result<()>;
@@ -53,9 +33,8 @@ pub struct WirelessEgress<T: EgressOps> {
     ops: T,
     dests: Vec<Ipv4Addr>,
     added: Vec<(Ipv4Addr, Ipv4Addr, u32)>,
-    /// 待下发/需迁移的目标集合；metric 幂等仍由 Windows adapter 保存原值。
-    applied_endpoint: Option<WlanEndpoint>,
     route_endpoint: Option<WlanEndpoint>,
+    metric_ifindex: Option<u32>,
 }
 
 impl<T: EgressOps> WirelessEgress<T> {
@@ -64,8 +43,8 @@ impl<T: EgressOps> WirelessEgress<T> {
             ops,
             dests: Vec::new(),
             added: Vec::new(),
-            applied_endpoint: None,
             route_endpoint: None,
+            metric_ifindex: None,
         }
     }
 
@@ -113,30 +92,27 @@ impl<T: EgressOps> WirelessEgress<T> {
                 }
             }
         }
-        self.applied_endpoint = Some(endpoint);
         match failure {
             Some(e) => Err(e),
             None => Ok(ROUTE_SETTLE),
         }
     }
 
-    pub fn wait_ready(&self) -> Duration {
-        ROUTE_SETTLE
-    }
-
-    pub fn suppress_metric(&mut self, endpoint: WlanEndpoint, target: u32) {
+    pub fn suppress_metric(&mut self, ifindex: u32, target: u32) {
         if target == 0 {
             return;
         }
-        self.ops.suppress_metric(endpoint.ifindex, target);
-        self.applied_endpoint = Some(endpoint);
+        self.ops.suppress_metric(ifindex, target);
+        self.metric_ifindex = Some(ifindex);
     }
 
     pub fn release_metric(&mut self) -> anyhow::Result<()> {
-        let Some(endpoint) = self.applied_endpoint else {
+        let Some(ifindex) = self.metric_ifindex else {
             return Ok(());
         };
-        self.ops.restore_metric(endpoint.ifindex)
+        self.ops.restore_metric(ifindex)?;
+        self.metric_ifindex = None;
+        Ok(())
     }
 
     /// 全量释放：/32 + metric。释放后模块可复用。
@@ -144,18 +120,15 @@ impl<T: EgressOps> WirelessEgress<T> {
         self.route_endpoint = None;
         let routes = self.prune_unwanted();
         let metric = self.release_metric();
-        if metric.is_ok() {
-            self.applied_endpoint = None;
-        }
         routes.and(metric)
     }
 }
 
-/// 防御纵深：panic/unwind 亦释放；显式 release 后为空操作。
+/// 兜底：离开作用域时清理仍持有的路由与 metric；显式 release 后为空操作。
 impl<T: EgressOps> Drop for WirelessEgress<T> {
     fn drop(&mut self) {
         if let Err(e) = self.release() {
-            log::warn!("Wireless Egress cleanup failed (adapter will retry on drop): {e:#}");
+            log::warn!("Wireless Egress cleanup failed on drop: {e:#}");
         }
     }
 }
@@ -165,6 +138,12 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MetricChange {
+        ifindex: u32,
+        metric: u32,
+    }
 
     #[derive(Default)]
     struct Ledger {
@@ -251,7 +230,6 @@ mod tests {
             ledger.borrow().routes,
             vec![(ip(2), ip(1), 15), (ip(3), ip(1), 15)]
         );
-        assert_eq!(egress.wait_ready(), ROUTE_SETTLE);
     }
 
     #[test]
@@ -269,7 +247,7 @@ mod tests {
     fn release_deletes_routes_and_restores_metric_once() {
         let (mut egress, ledger) = egress();
         egress.acquire(endpoint(15)).unwrap();
-        egress.suppress_metric(endpoint(15), 100);
+        egress.suppress_metric(15, 100);
         egress.release().unwrap();
         egress.release().unwrap();
         assert!(ledger.borrow().routes.is_empty());
@@ -289,7 +267,7 @@ mod tests {
     #[test]
     fn zero_metric_remains_unmanaged() {
         let (mut egress, ledger) = egress();
-        egress.suppress_metric(endpoint(15), 0);
+        egress.suppress_metric(15, 0);
         assert!(ledger.borrow().metrics.is_empty());
         egress.release().unwrap();
         assert!(ledger.borrow().released.is_empty());

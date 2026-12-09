@@ -9,105 +9,41 @@ mod win {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::EventLog::{
         DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
-        EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
+        EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
     };
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-        KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
-    };
+    use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_LOCAL_MACHINE};
 
     use super::EVENT_SOURCE_NAME;
-    use crate::win32::wide;
+    use crate::win32::{reg, wide};
 
-    pub const SOURCE_SUBKEY: &str =
-        r"SYSTEM\CurrentControlSet\Services\EventLog\Application\gdut-net";
-
-    fn pw(buf: &[u16]) -> PCWSTR {
-        PCWSTR(buf.as_ptr())
-    }
-
-    fn win32_err(step: &str, code: windows::Win32::Foundation::WIN32_ERROR) -> anyhow::Error {
-        anyhow::anyhow!("{step} failed: error {}", code.0)
-    }
-
-    /// 打开已存在的源键（KEY_SET_VALUE）；不存在报错由调用方处理。
-    fn open_source_key() -> Result<HKEY> {
-        let subkey = wide(SOURCE_SUBKEY);
-        let mut hkey = HKEY::default();
-        let ret = unsafe {
-            RegCreateKeyExW(
-                HKEY_LOCAL_MACHINE,
-                pw(&subkey),
-                None,
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut hkey,
-                None,
-            )
-        };
-        if ret != ERROR_SUCCESS {
-            return Err(win32_err("RegCreateKeyExW", ret));
-        }
-        Ok(hkey)
-    }
-
-    fn close_key(hkey: HKEY) -> Result<()> {
-        let ret = unsafe { RegCloseKey(hkey) };
-        if ret != ERROR_SUCCESS {
-            return Err(win32_err("RegCloseKey", ret));
-        }
-        Ok(())
-    }
+    const SOURCE_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\EventLog\Application\gdut-net";
 
     /// 注册事件源（install 时调用一次）：EventMessageFile 指向 netmsg.dll
     /// （其消息 3299 按 "%1" 原样输出），TypesSupported = 7（Error|Warning|Info）。
     pub fn register_source() -> Result<()> {
-        let hkey = open_source_key()?;
-
-        let value_name = wide("EventMessageFile");
-        let msg_file = wide(r"%SystemRoot%\System32\netmsg.dll");
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(msg_file.as_ptr().cast::<u8>(), msg_file.len() * 2)
-        };
-        let ret_msg =
-            unsafe { RegSetValueExW(hkey, pw(&value_name), None, REG_EXPAND_SZ, Some(bytes)) };
-
-        let value_name = wide("TypesSupported");
-        // REG_DWORD 按小端存储（Windows 注册表惯例）。
-        let ret_types = unsafe {
-            RegSetValueExW(
-                hkey,
-                pw(&value_name),
-                None,
-                REG_DWORD,
-                Some(&7u32.to_le_bytes()),
-            )
-        };
-        close_key(hkey).ok();
-        if ret_msg != ERROR_SUCCESS {
-            return Err(win32_err("Write EventMessageFile", ret_msg));
-        }
-        if ret_types != ERROR_SUCCESS {
-            return Err(win32_err("Write TypesSupported", ret_types));
-        }
+        reg::set_expand_string(
+            HKEY_LOCAL_MACHINE,
+            SOURCE_SUBKEY,
+            "EventMessageFile",
+            r"%SystemRoot%\System32\netmsg.dll",
+        )?;
+        reg::set_dword(HKEY_LOCAL_MACHINE, SOURCE_SUBKEY, "TypesSupported", 7)?;
         Ok(())
     }
 
     /// 删除事件源注册表键（uninstall 时调用）；键不存在视为已删除。
     pub fn unregister_source() -> Result<()> {
-        let ret = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, pw(&wide(SOURCE_SUBKEY))) };
+        let subkey = wide(SOURCE_SUBKEY);
+        let ret = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(subkey.as_ptr())) };
         if ret != ERROR_SUCCESS && ret != ERROR_FILE_NOT_FOUND {
-            return Err(win32_err("RegDeleteTreeW", ret));
+            anyhow::bail!("RegDeleteTreeW failed: error {}", ret.0);
         }
         Ok(())
     }
 
-    /// 事件级别：与 log crate 级别对应的三类经典事件。
+    /// 事件级别：服务日志镜像 warn/error。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum EventLevel {
-        Info,
         Warning,
         Error,
     }
@@ -115,7 +51,6 @@ mod win {
     impl EventLevel {
         fn raw(self) -> REPORT_EVENT_TYPE {
             match self {
-                EventLevel::Info => EVENTLOG_INFORMATION_TYPE,
                 EventLevel::Warning => EVENTLOG_WARNING_TYPE,
                 EventLevel::Error => EVENTLOG_ERROR_TYPE,
             }
@@ -129,9 +64,9 @@ mod win {
 
     impl EventLog {
         pub fn open() -> Result<Self> {
-            let handle =
-                unsafe { RegisterEventSourceW(PCWSTR::null(), pw(&wide(EVENT_SOURCE_NAME))) }
-                    .context("RegisterEventSourceW failed")?;
+            let source = wide(EVENT_SOURCE_NAME);
+            let handle = unsafe { RegisterEventSourceW(PCWSTR::null(), PCWSTR(source.as_ptr())) }
+                .context("RegisterEventSourceW failed")?;
             Ok(EventLog { handle })
         }
 
@@ -163,6 +98,6 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{register_source, unregister_source, EventLevel, EventLog, SOURCE_SUBKEY};
+pub use win::{register_source, unregister_source, EventLevel, EventLog};
 
 pub const EVENT_SOURCE_NAME: &str = "gdut-net";

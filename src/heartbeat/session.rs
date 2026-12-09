@@ -82,7 +82,6 @@ pub fn run_blocking(
             return Err(msg);
         }
     };
-    let _ = status_tx.send(HeartbeatStatus::Running);
     let peer = SocketAddr::from((server, port));
     if let Err(e) = sock.connect(peer) {
         let msg = format!("connect {peer} failed: {e}");
@@ -96,6 +95,7 @@ pub fn run_blocking(
         let _ = status_tx.send(HeartbeatStatus::Error(msg.clone()));
         return Err(msg);
     }
+    let _ = status_tx.send(HeartbeatStatus::Running);
 
     let mut ka1_cnt: u8 = 0x01;
     let mut ka2_cnt: u8 = 0;
@@ -127,7 +127,9 @@ pub fn run_blocking(
                 }
             },
             None => {
-                log::warn!("Heartbeat: ka1_pkt1 response timeout, resetting round");
+                if !stop.is_cancelled() {
+                    log::warn!("Heartbeat: ka1_pkt1 response timeout, resetting round");
+                }
                 continue;
             }
         };
@@ -158,10 +160,12 @@ pub fn run_blocking(
             let _ = status_tx.send(HeartbeatStatus::Error(msg.clone()));
             return Err(msg);
         }
-        let resp = match recv_retry(&sock, &stop) {
+        let mut resp = match recv_retry(&sock, &stop) {
             Some(r) => r,
             None => {
-                log::warn!("Heartbeat: ka2_pkt1 no response, resetting round");
+                if !stop.is_cancelled() {
+                    log::warn!("Heartbeat: ka2_pkt1 no response, resetting round");
+                }
                 continue;
             }
         };
@@ -187,43 +191,29 @@ pub fn run_blocking(
                 let _ = status_tx.send(HeartbeatStatus::Error(msg.clone()));
                 return Err(msg);
             }
-            let resp = match recv_retry(&sock, &stop) {
+            resp = match recv_retry(&sock, &stop) {
                 Some(r) => r,
                 None => {
-                    log::warn!("Heartbeat: ka2_pkt1 (retry) no response, resetting round");
+                    if !stop.is_cancelled() {
+                        log::warn!("Heartbeat: ka2_pkt1 (retry) no response, resetting round");
+                    }
                     continue;
                 }
             };
-            match spec::parse_ka2_resp(&resp) {
-                Some(r) => {
-                    key = r.key;
-                    if let Some(f) = r.flag {
-                        ka2_flag = f;
-                    }
-                }
-                None => {
-                    log::warn!(
-                        "Heartbeat: failed to parse ka2 (retry) response ({} bytes), resetting round",
-                        resp.len()
-                    );
-                    continue;
+        }
+        match spec::parse_ka2_resp(&resp) {
+            Some(r) => {
+                key = r.key;
+                if let Some(f) = r.flag {
+                    ka2_flag = f;
                 }
             }
-        } else {
-            match spec::parse_ka2_resp(&resp) {
-                Some(r) => {
-                    key = r.key;
-                    if let Some(f) = r.flag {
-                        ka2_flag = f;
-                    }
-                }
-                None => {
-                    log::warn!(
-                        "Heartbeat: failed to parse ka2 response ({} bytes), resetting round",
-                        resp.len()
-                    );
-                    continue;
-                }
+            None => {
+                log::warn!(
+                    "Heartbeat: failed to parse ka2 response ({} bytes), resetting round",
+                    resp.len()
+                );
+                continue;
             }
         }
 
@@ -248,14 +238,16 @@ pub fn run_blocking(
 /// 可中断睡眠：每 100ms 检查一次 stop；返回 false 表示已取消。
 fn sleep_interruptible(total: Duration, stop: &CancellationToken) -> bool {
     let deadline = Instant::now() + total;
-    while Instant::now() < deadline {
+    loop {
         if stop.is_cancelled() {
             return false;
         }
-        let step = Duration::from_millis(100).min(deadline - Instant::now());
-        sleep(step);
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return true;
+        }
+        sleep(Duration::from_millis(100).min(rem));
     }
-    !stop.is_cancelled()
 }
 
 /// 每轮新随机 16 位（KA2 rand，大端入报文）。

@@ -3,7 +3,7 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -79,27 +79,36 @@ pub(super) struct Challenge {
 #[derive(Default)]
 pub(super) struct Billing {
     session: Option<Session>,
+    next_id: u64,
+    pending_id: Option<u64>,
     pub state: State,
     pub details: Option<Details>,
 }
 
 impl Billing {
     pub fn check(&mut self, ctx: &egui::Context) {
-        self.send(ctx, Action::Check);
+        let id = self.next_request_id();
+        self.send(ctx, id, Action::Check(id), false);
     }
 
     pub fn submit_challenge(&mut self, ctx: &egui::Context) {
-        if let State::Challenge(challenge) = &self.state {
-            let code = challenge.answer.trim();
-            if !code.is_empty() {
-                self.send(ctx, Action::Submit(code.to_owned()));
-            }
+        let code = match &self.state {
+            State::Challenge(challenge) => challenge.answer.trim().to_owned(),
+            _ => return,
+        };
+        if code.is_empty() {
+            return;
         }
+        let id = self.next_request_id();
+        // If the browser worker died while showing a captcha, don't submit into a blank page;
+        // restart a fresh check instead.
+        self.send(ctx, id, Action::Submit(id, code), true);
     }
 
     /// 关闭隐藏的 WebView2 进程释放内存，保留已查到的账务快照。
     pub fn release_browser(&mut self) {
         self.session = None;
+        self.pending_id = None;
         if matches!(self.state, State::Loading | State::Challenge(_)) {
             self.state = if self.details.is_some() {
                 State::Ready
@@ -109,20 +118,35 @@ impl Billing {
         }
     }
 
-    fn send(&mut self, ctx: &egui::Context, action: Action) {
+    fn next_request_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn send(&mut self, ctx: &egui::Context, id: u64, action: Action, fallback_to_check: bool) {
         if let Some(session) = &self.session {
             if session.send(action.clone()) {
+                self.pending_id = Some(id);
                 self.state = State::Loading;
                 return;
             }
             // 工作线程已退出，丢弃旧会话后尝试重建一次。
             self.session = None;
         }
+        let first_action = if fallback_to_check {
+            Action::Check(id)
+        } else {
+            action
+        };
         self.session = Session::start(ctx.clone()).ok();
         self.state = match &self.session {
-            Some(session) if session.send(action) => State::Loading,
+            Some(session) if session.send(first_action) => {
+                self.pending_id = Some(id);
+                State::Loading
+            }
             _ => {
                 self.session = None;
+                self.pending_id = None;
                 State::Unavailable
             }
         };
@@ -130,20 +154,19 @@ impl Billing {
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.session else { return };
-        for update in session.updates.try_iter() {
+        for (id, update) in session.updates.try_iter() {
+            if id != 0 && self.pending_id != Some(id) {
+                continue;
+            }
+            if id != 0 {
+                self.pending_id = None;
+            }
             self.state = match update {
-                Update::Challenge { image, retry } => {
-                    self.details = None;
-                    State::Challenge(Challenge {
-                        image: ctx.load_texture(
-                            "billing_captcha",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ),
-                        answer: String::new(),
-                        retry,
-                    })
-                }
+                Update::Challenge { image, retry } => State::Challenge(Challenge {
+                    image: ctx.load_texture("billing_captcha", image, egui::TextureOptions::LINEAR),
+                    answer: String::new(),
+                    retry,
+                }),
                 Update::Details(details) => {
                     self.details = Some(details);
                     State::Ready
@@ -159,14 +182,15 @@ impl Billing {
         }
         if matches!(self.state, State::Unavailable) {
             self.session = None;
+            self.pending_id = None;
         }
     }
 }
 
 #[derive(Clone)]
 enum Action {
-    Check,
-    Submit(String),
+    Check(u64),
+    Submit(u64, String),
     Stop,
 }
 
@@ -227,7 +251,7 @@ struct Credentials<'a> {
 struct Session {
     actions: mpsc::Sender<Action>,
     wake: Arc<OwnedHandle>,
-    updates: mpsc::Receiver<Update>,
+    updates: mpsc::Receiver<(u64, Update)>,
 }
 
 impl Session {
@@ -240,13 +264,13 @@ impl Session {
         std::thread::Builder::new()
             .name("gdut-net-billing".into())
             .spawn(move || {
-                let publish = |update| {
-                    let _ = update_tx.send(update);
+                let publish = |id, update| {
+                    let _ = update_tx.send((id, update));
                     ctx.request_repaint();
                 };
                 if let Err(error) = run(&worker_wake, &action_rx, &publish) {
                     log::warn!("Billing browser unavailable: {error:#}");
-                    publish(Update::Unavailable);
+                    publish(0, Update::Unavailable);
                 }
             })?;
         Ok(Self {
@@ -271,7 +295,7 @@ impl Drop for Session {
 fn run(
     wake: &OwnedHandle,
     actions: &mpsc::Receiver<Action>,
-    publish: &impl Fn(Update),
+    publish: &impl Fn(u64, Update),
 ) -> Result<()> {
     let _apartment = Apartment::enter()?;
     let window = BrowserHost::new()?;
@@ -281,7 +305,6 @@ fn run(
     browser.watch_pages(pages_tx.clone(), Arc::clone(&active_id))?;
 
     let mut request = None;
-    let mut request_id = 0_u64;
     loop {
         // 队列中若积压多条操作，Stop 优先，否则只执行最新一条，避免并发导航串台。
         let mut latest_action = None;
@@ -292,18 +315,25 @@ fn run(
             latest_action = Some(action);
         }
         if let Some(action) = latest_action {
-            request_id += 1;
-            active_id.store(request_id, Ordering::Release);
-            let mut next = Request::new(request_id);
+            let id = match &action {
+                Action::Check(id) | Action::Submit(id, _) => *id,
+                Action::Stop => return Ok(()),
+            };
+            active_id.store(id, Ordering::Release);
+            let mut next = Request::new(id);
             let failed = match action {
                 Action::Stop => return Ok(()),
-                Action::Check => {
+                Action::Check(_) => {
                     let _ = unsafe { browser.view.Stop() };
-                    unsafe { browser.view.Navigate(&HSTRING::from(DASHBOARD)) }
-                        .is_err()
-                        .then_some(Update::Failed)
+                    match unsafe { browser.view.Navigate(&HSTRING::from(DASHBOARD)) } {
+                        Ok(()) => None,
+                        Err(e) => {
+                            log::debug!("Billing Navigate failed: {e}");
+                            Some(Update::Failed)
+                        }
+                    }
                 }
-                Action::Submit(code) => next.submit(&browser, &code, pages_tx.clone()),
+                Action::Submit(_, code) => next.submit(&browser, &code, pages_tx.clone()),
             };
             request = finish_or_wait(next, failed, publish);
         }
@@ -354,7 +384,10 @@ fn run(
                     }
                 }
                 Page::Traffic { data, .. } => Some(active.finish(data)),
-                Page::Failed(_) => Some(active.finish(None)),
+                Page::Failed(_) => {
+                    log::debug!("Billing request {} failed during page step", active.id);
+                    Some(active.finish(None))
+                }
             };
             request = finish_or_wait(active, result, publish);
         }
@@ -363,6 +396,7 @@ fn run(
         if let Some(mut active) = request.take() {
             let now = Instant::now();
             let result = if active.deadline <= now {
+                log::debug!("Billing request {} timed out", active.id);
                 let _ = unsafe { browser.view.Stop() };
                 Some(active.finish(None))
             } else if active.probe_at.is_some_and(|probe| probe <= now) {
@@ -384,7 +418,12 @@ fn run(
             }
         }
         // 浏览器宿主始终隐藏，等页面回调、托盘操作或查询截止。
-        super::pump_once(Some(wait), Some(&HANDLE(wake.as_raw_handle())))?;
+        if matches!(
+            super::pump_once(wait, &HANDLE(wake.as_raw_handle()))?,
+            super::Pump::Quit
+        ) {
+            return Ok(());
+        }
     }
 }
 
@@ -451,11 +490,11 @@ impl Request {
 fn finish_or_wait(
     request: Request,
     result: Option<Update>,
-    publish: &impl Fn(Update),
+    publish: &impl Fn(u64, Update),
 ) -> Option<Request> {
     match result {
         Some(result) => {
-            publish(result);
+            publish(request.id, result);
             None
         }
         None => Some(request),
@@ -466,14 +505,10 @@ fn captcha_image(width: usize, height: usize, rgba: &str) -> Option<egui::ColorI
     if !(1..=512).contains(&width) || !(1..=128).contains(&height) {
         return None;
     }
-    let size = width * height * 4;
-    if rgba.len() != size.div_ceil(3) * 4 {
-        return None;
-    }
     let pixels = base64::engine::general_purpose::STANDARD
         .decode(rgba)
         .ok()?;
-    (pixels.len() == size)
+    (pixels.len() == width * height * 4)
         .then(|| egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels))
 }
 
@@ -512,8 +547,8 @@ impl Browser {
             }),
         )?;
         let environment: ICoreWebView2Environment10 = rx
-            .recv_timeout(QUERY_TIMEOUT)
-            .context("Timed out waiting for WebView2 environment")?
+            .recv()
+            .context("WebView2 environment callback did not complete")?
             .context("Missing WebView2 environment")?
             .cast()?;
         let options = unsafe { environment.CreateCoreWebView2ControllerOptions() }?;
@@ -532,8 +567,8 @@ impl Browser {
             }),
         )?;
         let controller = rx
-            .recv_timeout(QUERY_TIMEOUT)
-            .context("Timed out waiting for WebView2 controller")?
+            .recv()
+            .context("WebView2 controller callback did not complete")?
             .context("Missing WebView2 controller")?;
         let view = unsafe { controller.CoreWebView2() }?;
         let browser = Self { controller, view };
@@ -556,13 +591,24 @@ impl Browser {
 
     fn watch_pages(&self, pages: mpsc::Sender<Page>, active_id: Arc<AtomicU64>) -> Result<()> {
         let mut token = 0;
+        let nav_owner = Arc::new(Mutex::new(None::<(u64, u64)>));
+        let start_owner = Arc::clone(&nav_owner);
         unsafe {
             self.view.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let mut uri = PWSTR::null();
                         args.Uri(&mut uri)?;
-                        args.SetCancel(portal_path(&take_pwstr(uri)).is_none())?;
+                        let allowed = portal_path(&take_pwstr(uri)).is_some();
+                        args.SetCancel(!allowed)?;
+                        if allowed {
+                            let mut nav_id = 0_u64;
+                            if args.NavigationId(&mut nav_id).is_ok() {
+                                if let Ok(mut guard) = start_owner.lock() {
+                                    *guard = Some((nav_id, active_id.load(Ordering::Acquire)));
+                                }
+                            }
+                        }
                     }
                     Ok(())
                 })),
@@ -580,7 +626,12 @@ impl Browser {
             self.view.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |view, args| {
                     if let (Some(view), Some(args)) = (view, args) {
-                        let request_id = active_id.load(Ordering::Acquire);
+                        let mut nav_id = 0_u64;
+                        args.NavigationId(&mut nav_id)?;
+                        let request_id = match nav_owner.lock().ok().and_then(|g| *g) {
+                            Some((expected_nav, req_id)) if expected_nav == nav_id => req_id,
+                            _ => return Ok(()),
+                        };
                         let mut success = BOOL::default();
                         args.IsSuccess(&mut success)?;
                         if success.as_bool() {
@@ -591,6 +642,7 @@ impl Browser {
                             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             args.WebErrorStatus(&mut status)?;
                             if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                                log::debug!("Billing navigation failed: status={}", status.0);
                                 let _ = pages.send(Page::Failed(request_id));
                             }
                         }
@@ -692,7 +744,10 @@ fn inspect_page(
         Some(path) if path.starts_with("/login") => {
             let _ = pages.send(Page::Login(request_id));
         }
-        _ => {}
+        other => {
+            log::debug!("Billing landed on unexpected path: {other:?}");
+            let _ = pages.send(Page::Failed(request_id));
+        }
     }
     Ok(())
 }

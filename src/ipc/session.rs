@@ -59,13 +59,12 @@ mod win {
                 .with_context(|| format!("Failed to connect to {PIPE_NAME} (service not running?)"))
         }
 
-        /// 读下一帧快照（跳过非法帧）。
-        pub async fn next_snapshot(&mut self) -> Result<StateSnapshot> {
+        /// 读下一帧服务端消息（跳过非法帧）。
+        pub async fn next_message(&mut self) -> Result<ServerMsg> {
             loop {
-                // 先吃缓冲里已有的完整帧。
                 while let Some(frame) = self.buf.pop_front() {
                     match serde_json::from_slice::<ServerMsg>(&frame) {
-                        Ok(ServerMsg::State { state }) => return Ok(state),
+                        Ok(msg) => return Ok(msg),
                         Err(e) => log::debug!("Ignoring invalid server frame: {e}"),
                     }
                 }
@@ -82,6 +81,15 @@ mod win {
             }
         }
 
+        /// 读下一帧快照（忽略非快照消息）。
+        pub async fn next_snapshot(&mut self) -> Result<StateSnapshot> {
+            loop {
+                if let ServerMsg::State { state } = self.next_message().await? {
+                    return Ok(state);
+                }
+            }
+        }
+
         /// 发送命令（不等回显）。
         pub async fn send(&mut self, c: Command) -> Result<()> {
             let frame = encode_frame(&ClientMsg::Cmd { c });
@@ -93,7 +101,7 @@ mod win {
             Ok(())
         }
 
-        async fn set_mode_confirmed(&mut self, mode: NetMode) -> Result<StateSnapshot> {
+        pub async fn set_mode_confirmed(&mut self, mode: NetMode) -> Result<StateSnapshot> {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let initial = self.next_snapshot().await?;
                 if initial.mode == mode {

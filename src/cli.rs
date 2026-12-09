@@ -85,51 +85,33 @@ pub fn dispatch() -> Result<()> {
     if !matches!(cli.cmd, Cmd::Run | Cmd::Tray) {
         crate::logging::init_cli_logging();
     }
+    #[cfg(not(windows))]
+    {
+        let _ = cli;
+        bail!("gdut-net commands are only supported on Windows");
+    }
+    #[cfg(windows)]
     match cli.cmd {
-        #[cfg(windows)]
         Cmd::Run => crate::service::service_main(),
-        #[cfg(not(windows))]
-        Cmd::Run => bail!("run is only supported on Windows"),
-        #[cfg(windows)]
         Cmd::Install { keep_password } => {
             crate::service::install(&cli.config, cli.password_stdin, keep_password)
         }
-        #[cfg(not(windows))]
-        Cmd::Install { keep_password: _ } => bail!("install is only supported on Windows"),
-        #[cfg(windows)]
         Cmd::Uninstall { purge } => crate::service::uninstall(&cli.config, purge),
-        #[cfg(not(windows))]
-        Cmd::Uninstall { purge: _ } => bail!("uninstall is only supported on Windows"),
-        #[cfg(windows)]
         Cmd::Status => {
             let s = crate::ipc::session::status_snapshot()?;
             print_status(&s);
             Ok(())
         }
-        #[cfg(not(windows))]
-        Cmd::Status => bail!("status is only supported on Windows"),
-        #[cfg(windows)]
         Cmd::Tray => crate::tray::run_tray(false),
-        #[cfg(not(windows))]
-        Cmd::Tray => bail!("tray is only supported on Windows"),
-        #[cfg(windows)]
         Cmd::Wireless {
             action: WirelessAction::Test,
         } => crate::wireless::test::cli_test(&cli.config),
-        #[cfg(not(windows))]
-        Cmd::Wireless {
-            action: WirelessAction::Test,
-        } => bail!("wireless is only supported on Windows"),
-        #[cfg(windows)]
         Cmd::Wireless {
             action: WirelessAction::Off,
         } => wireless_set_mode(NetMode::WiredExclusive),
-        #[cfg(windows)]
         Cmd::Wireless {
             action: WirelessAction::Standby,
         } => wireless_set_mode(NetMode::WiredPlusStandby),
-        #[cfg(not(windows))]
-        Cmd::Wireless { action: _ } => bail!("wireless is only supported on Windows"),
     }
 }
 

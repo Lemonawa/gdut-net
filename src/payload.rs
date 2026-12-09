@@ -21,10 +21,10 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// 文件名白名单：非空、无路径分隔符、无 `..`、无 ASCII 控制字符。
+/// 文件名白名单：非空、非 `.`、无路径分隔符、无 `..`、无 ASCII 控制字符。
 pub fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        bail!("payload entry name is empty");
+    if name.is_empty() || name == "." {
+        bail!("payload entry name {name:?} is invalid");
     }
     if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') {
         bail!("payload entry name {name:?} must not contain path separators or \"..\"");
@@ -35,17 +35,17 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn pack(setup: &[u8], entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+pub fn pack(setup: &[u8], entries: &[Entry]) -> Result<Vec<u8>> {
     let mut seen = std::collections::HashSet::new();
-    for (name, _) in entries {
+    for Entry { name, .. } in entries {
         validate_name(name)?;
-        if !seen.insert(name.clone()) {
+        if !seen.insert(name.as_str()) {
             bail!("duplicate payload entry name {name:?}");
         }
     }
     let mut out = setup.to_vec();
     let mut toc: Vec<u8> = Vec::new();
-    for (name, data) in entries {
+    for Entry { name, data } in entries {
         let offset = out.len() as u64;
         out.extend_from_slice(data);
         let name_bytes = name.as_bytes();
@@ -96,6 +96,7 @@ pub fn unpack(exe: &[u8]) -> Result<Option<Vec<Entry>>> {
     entries
         .try_reserve_exact(count)
         .context("Failed to reserve payload entries")?;
+    let mut seen = std::collections::HashSet::new();
     for _ in 0..count {
         if pos + 2 > toc.len() {
             bail!("payload TOC truncated");
@@ -109,6 +110,9 @@ pub fn unpack(exe: &[u8]) -> Result<Option<Vec<Entry>>> {
             .context("payload entry name is not UTF-8")?
             .to_string();
         validate_name(&name)?;
+        if !seen.insert(name.clone()) {
+            bail!("duplicate payload entry name {name:?}");
+        }
         pos += name_len;
         let offset = u64::from_le_bytes(toc[pos..pos + 8].try_into().unwrap()) as usize;
         pos += 8;

@@ -1,4 +1,10 @@
-use gdut_net::http::{is_auth_redirect, parse_status_code, parse_url, read_acceptable, ReadPolicy};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+use gdut_net::http::{
+    get_async, is_auth_redirect, parse_status_code, parse_url, ReadMode, Request,
+};
 
 #[test]
 fn parse_url_splits_host_port_path() {
@@ -41,25 +47,6 @@ fn auth_redirect_keywords() {
     assert!(!is_auth_redirect("http://www.example.com/"));
 }
 
-#[test]
-fn read_policy_decides_partial_reads() {
-    // Complete（portal）：任何读错误都算失败，哪怕已有字节。
-    assert!(!read_acceptable(ReadPolicy::Complete, false, true));
-    assert!(!read_acceptable(ReadPolicy::Complete, false, false));
-    assert!(read_acceptable(ReadPolicy::Complete, true, false));
-    assert!(read_acceptable(ReadPolicy::Complete, true, true));
-    // AcceptPartial（probe）：已有字节时接受读错误（旧 `!read_ok && buf.is_empty()` 语义）。
-    assert!(read_acceptable(ReadPolicy::AcceptPartial, false, true));
-    assert!(!read_acceptable(ReadPolicy::AcceptPartial, false, false));
-    assert!(read_acceptable(ReadPolicy::AcceptPartial, true, false));
-    assert!(read_acceptable(ReadPolicy::AcceptPartial, true, true));
-}
-
-use gdut_net::http::{get, get_async, Request};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::time::{Duration, Instant};
-
 fn serve(
     handler: impl FnOnce(TcpStream) + Send + 'static,
 ) -> (String, std::thread::JoinHandle<()>) {
@@ -83,7 +70,6 @@ fn serve(
 
 fn slow_body(mut stream: TcpStream) {
     stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
-    // Every byte arrives well within the old per-read timeout.
     for _ in 0..30 {
         if stream.write_all(b"x").is_err() {
             break;
@@ -92,35 +78,18 @@ fn slow_body(mut stream: TcpStream) {
     }
 }
 
-#[test]
-fn synchronous_request_deadline_bounds_a_continuously_dripping_body() {
+#[tokio::test]
+async fn asynchronous_request_deadline_bounds_a_continuously_dripping_body() {
     let (url, server) = serve(slow_body);
     let started = Instant::now();
-    let result = get(&Request {
+    let result = get_async(&Request {
         url: &url,
         bind_ip: Ipv4Addr::LOCALHOST,
         user_agent: "test",
         timeout: Duration::from_millis(180),
         max_bytes: 65536,
-        read_policy: ReadPolicy::Complete,
-    });
-    assert!(result.is_err());
-    assert!(started.elapsed() < Duration::from_millis(700));
-    server.join().unwrap();
-}
-
-#[tokio::test]
-async fn asynchronous_request_deadline_bounds_a_continuously_dripping_body() {
-    let (url, server) = serve(slow_body);
-    let started = Instant::now();
-    let result = get_async(
-        url,
-        Ipv4Addr::LOCALHOST,
-        "test",
-        Duration::from_millis(180),
-        65536,
-        ReadPolicy::Complete,
-    )
+        read_mode: ReadMode::FullBody,
+    })
     .await;
     assert!(result.is_err());
     assert!(started.elapsed() < Duration::from_millis(700));
@@ -137,14 +106,17 @@ async fn cancelling_async_request_closes_the_actual_socket() {
         let result = stream.read(&mut byte);
         closed_tx.send(matches!(result, Ok(0))).unwrap();
     });
-    let task = tokio::spawn(get_async(
-        url,
-        Ipv4Addr::LOCALHOST,
-        "test",
-        Duration::from_secs(10),
-        65536,
-        ReadPolicy::Complete,
-    ));
+    let task = tokio::spawn(async move {
+        get_async(&Request {
+            url: &url,
+            bind_ip: Ipv4Addr::LOCALHOST,
+            user_agent: "test",
+            timeout: Duration::from_secs(10),
+            max_bytes: 65536,
+            read_mode: ReadMode::FullBody,
+        })
+        .await
+    });
     ready_rx.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -159,14 +131,14 @@ async fn cancelling_async_request_closes_the_actual_socket() {
 async fn probe_finishes_after_complete_headers_without_waiting_for_body() {
     let (url, server) = serve(slow_body);
     let started = Instant::now();
-    let response = get_async(
-        url,
-        Ipv4Addr::LOCALHOST,
-        "test",
-        Duration::from_secs(2),
-        16384,
-        ReadPolicy::AcceptPartial,
-    )
+    let response = get_async(&Request {
+        url: &url,
+        bind_ip: Ipv4Addr::LOCALHOST,
+        user_agent: "test",
+        timeout: Duration::from_secs(2),
+        max_bytes: 16384,
+        read_mode: ReadMode::HeadersOnly,
+    })
     .await
     .unwrap();
     assert_eq!(response.status, 200);
@@ -181,14 +153,14 @@ async fn partial_auth_redirect_header_is_not_mistaken_for_alive() {
             .write_all(b"HTTP/1.0 302 Found\r\nLocation: http://portal")
             .unwrap();
     });
-    assert!(get_async(
-        url,
-        Ipv4Addr::LOCALHOST,
-        "test",
-        Duration::from_secs(1),
-        16384,
-        ReadPolicy::AcceptPartial
-    )
+    assert!(get_async(&Request {
+        url: &url,
+        bind_ip: Ipv4Addr::LOCALHOST,
+        user_agent: "test",
+        timeout: Duration::from_secs(1),
+        max_bytes: 16384,
+        read_mode: ReadMode::HeadersOnly,
+    })
     .await
     .is_err());
     server.join().unwrap();

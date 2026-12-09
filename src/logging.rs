@@ -43,6 +43,7 @@ pub fn init_tray_logging(log_dir: &str, basename: &str) -> Option<LoggerHandle> 
     let result = Logger::try_with_str("info").and_then(|logger| {
         logger
             .log_to_file(FileSpec::default().directory(log_dir).basename(basename))
+            .format(flexi_logger::detailed_format)
             .append()
             .rotate(
                 Criterion::Size(rotation_bytes(LOG_MAX_SIZE_MB)),

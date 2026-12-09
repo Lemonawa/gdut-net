@@ -1,22 +1,23 @@
-//! /32 主机路由 + WLAN 接口 metric 管理（ADR-0005）。
-//! 自包含铁律：ensure/teardown 成对，三条出口（让位/切模式/服务停止）全覆盖。
+//! /32 主机路由 + WLAN 接口 metric Win32 适配层（ADR-0005）。
+//!
+//! 路由账本由 [`WirelessEgress`] 单一维护；本适配器仅保存接口原 metric 以便成对还原。
 
 use std::net::Ipv4Addr;
 
-use anyhow::{anyhow, Result};
-
-use crate::wireless::egress::EgressOps;
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS};
+use anyhow::{anyhow, ensure, Result};
+use windows::Win32::Foundation::{
+    ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
-    CreateIpForwardEntry2, DeleteIpForwardEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
-    InitializeIpForwardEntry, InitializeIpInterfaceEntry, SetIpInterfaceEntry, IP_ADDRESS_PREFIX,
-    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2,
+    GetIpInterfaceEntry, InitializeIpForwardEntry, InitializeIpInterfaceEntry, SetIpInterfaceEntry,
+    IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, IN_ADDR, IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
 };
 
-type Entry = (Ipv4Addr, Ipv4Addr, u32); // (dest, gw, ifindex)
+use crate::wireless::egress::EgressOps;
 
 fn sockaddr_in4(ip: Ipv4Addr) -> SOCKADDR_INET {
     SOCKADDR_INET {
@@ -24,7 +25,7 @@ fn sockaddr_in4(ip: Ipv4Addr) -> SOCKADDR_INET {
             sin_family: AF_INET,
             sin_addr: IN_ADDR {
                 S_un: IN_ADDR_0 {
-                    // 必须网络序（见 wireless::ipv4_to_s_addr 的教训注释）。
+                    // 必须网络序（见 wireless::ipv4_to_s_addr）。
                     S_addr: crate::wireless::ipv4_to_s_addr(ip),
                 },
             },
@@ -47,50 +48,61 @@ fn forward_row(dest: Ipv4Addr, gw: Ipv4Addr, ifindex: u32) -> MIB_IPFORWARD_ROW2
     row
 }
 
-fn add(dest: Ipv4Addr, gw: Ipv4Addr, ifindex: u32) -> Result<()> {
+fn add_route(dest: Ipv4Addr, gw: Ipv4Addr, ifindex: u32) -> Result<()> {
     let row = forward_row(dest, gw, ifindex);
     let err = unsafe { CreateIpForwardEntry2(&row) };
-    if err != ERROR_SUCCESS && err != ERROR_OBJECT_ALREADY_EXISTS {
-        return Err(anyhow!("CreateIpForwardEntry2({dest}) failed: {}", err.0));
-    }
+    ensure!(
+        err == ERROR_SUCCESS || err == ERROR_OBJECT_ALREADY_EXISTS,
+        "CreateIpForwardEntry2({dest}) failed: {}",
+        err.0
+    );
     Ok(())
 }
 
-fn del(dest: Ipv4Addr, gw: Ipv4Addr, ifindex: u32) -> Result<()> {
+fn del_route(dest: Ipv4Addr, gw: Ipv4Addr, ifindex: u32) -> Result<()> {
     let row = forward_row(dest, gw, ifindex);
     let err = unsafe { DeleteIpForwardEntry2(&row) };
-    if err != ERROR_SUCCESS && err != ERROR_NOT_FOUND {
-        return Err(anyhow!("DeleteIpForwardEntry2({dest}) failed: {}", err.0));
-    }
+    ensure!(
+        err == ERROR_SUCCESS || err == ERROR_NOT_FOUND,
+        "DeleteIpForwardEntry2({dest}) failed: {}",
+        err.0
+    );
     Ok(())
 }
 
-fn set_metric(ifindex: u32, metric: u32, auto: bool) -> Result<()> {
+fn read_interface_row(ifindex: u32) -> std::result::Result<MIB_IPINTERFACE_ROW, WIN32_ERROR> {
     let mut row = MIB_IPINTERFACE_ROW::default();
     unsafe { InitializeIpInterfaceEntry(&mut row) };
     row.Family = AF_INET;
     row.InterfaceIndex = ifindex;
     let err = unsafe { GetIpInterfaceEntry(&mut row) };
-    if err != ERROR_SUCCESS {
-        return Err(anyhow!("GetIpInterfaceEntry({ifindex}) failed: {}", err.0));
+    if err == ERROR_SUCCESS {
+        Ok(row)
+    } else {
+        Err(err)
     }
-    // 已知坑：IPv4 Set 前必须 SitePrefixLength=0（MSDN 明示）。
+}
+
+fn write_interface_metric(mut row: MIB_IPINTERFACE_ROW, metric: u32, auto: bool) -> Result<()> {
+    // MSDN：IPv4 SetIpInterfaceEntry 前必须将 SitePrefixLength 置 0。
     row.SitePrefixLength = 0;
     row.Metric = metric;
     row.UseAutomaticMetric = u8::from(auto);
     let err = unsafe { SetIpInterfaceEntry(&mut row) };
-    if err != ERROR_SUCCESS {
-        return Err(anyhow!("SetIpInterfaceEntry({ifindex}) failed: {}", err.0));
-    }
+    ensure!(
+        err == ERROR_SUCCESS,
+        "SetIpInterfaceEntry({}) failed: {}",
+        row.InterfaceIndex,
+        err.0
+    );
     Ok(())
 }
 
-/// 保存已加条目与已改接口，成对回滚。
+/// Windows 路由/metric 适配层；仅保存被压制接口的原 metric 值。
 #[derive(Default)]
 pub struct RouteGuard {
-    added: Vec<Entry>,
-    saved_metric: Option<(u32, u32, bool)>, // (ifindex, 原值, 原 UseAutomaticMetric)
-    applied_metric_ifindex: Option<u32>,
+    saved_metric: Option<(u32, u32, bool)>, // (ifindex, 原 metric, 原 UseAutomaticMetric)
+    applied_ifindex: Option<u32>,
 }
 
 impl RouteGuard {
@@ -98,143 +110,75 @@ impl RouteGuard {
         Self::default()
     }
 
-    /// 幂等：确保 dests 的 /32 都经 gw@ifindex 存在，多余的删掉；失败仅记日志（warn）。
-    /// 以 (dest, gw, ifindex) 三元组记账：WLAN 重连换 ifindex/网关（真机观察
-    /// 15→16）时，旧元组不得短路新路径的添加——先删旧路径再按新路径重加。
-    pub fn ensure(&mut self, dests: &[Ipv4Addr], gw: Ipv4Addr, ifindex: u32) {
-        let wanted: Vec<_> = dests.iter().map(|d| (*d, gw, ifindex)).collect();
-        for (d, g, i) in self.added.clone() {
-            if !wanted.contains(&(d, g, i)) {
-                if let Err(e) = self.delete_route(d, g, i) {
-                    log::warn!("RouteGuard stale route cleanup failed: {e:#}");
-                }
-            }
-        }
-        for (d, g, i) in wanted {
-            if let Err(e) = self.add_route(d, g, i) {
-                log::warn!("RouteGuard add {d} failed: {e:#}");
-            }
-        }
-    }
-
-    /// 幂等压制 WLAN 接口 metric 到 target（首次保存原值）；target==0 不动作。
-    pub fn set_standby_metric(&mut self, ifindex: u32, target: u32) {
-        if target == 0 {
+    fn suppress(&mut self, ifindex: u32, target: u32) {
+        if target == 0 || self.applied_ifindex == Some(ifindex) {
             return;
         }
-        if self.applied_metric_ifindex == Some(ifindex) {
-            return; // 幂等
+        // 接口号变化时先尝试还原旧接口，再读取并保存新接口的原值。
+        if self.saved_metric.is_some_and(|(old, _, _)| old != ifindex) {
+            if let Err(e) = self.restore() {
+                log::warn!("RouteGuard: failed to restore previous metric before switch: {e:#}");
+            }
         }
-        // 原值只保存一次：同接口的重试（释放失败后再次压制）不得覆盖它。
-        // 接口变了（WLAN 重连换 ifindex，真机观察 15→16）：旧接口已消失，
-        // 按新接口重新读取并保存真实原值，保证释放作用于活接口。
-        if self
-            .saved_metric
-            .is_none_or(|(saved_ifindex, _, _)| saved_ifindex != ifindex)
-        {
-            // 先读原值（保存），再压
-            let mut row = MIB_IPINTERFACE_ROW::default();
-            unsafe { InitializeIpInterfaceEntry(&mut row) };
-            row.Family = AF_INET;
-            row.InterfaceIndex = ifindex;
-            if unsafe { GetIpInterfaceEntry(&mut row) } != ERROR_SUCCESS {
-                log::warn!("RouteGuard: read metric of if{ifindex} failed, skip suppression");
+        let row = match read_interface_row(ifindex) {
+            Ok(row) => row,
+            Err(err) => {
+                log::warn!(
+                    "RouteGuard: read metric of if{ifindex} failed ({}), skip suppression",
+                    err.0
+                );
                 return;
             }
+        };
+        if self.saved_metric.is_none() {
             self.saved_metric = Some((ifindex, row.Metric, row.UseAutomaticMetric != 0));
         }
-        if let Err(e) = set_metric(ifindex, target, false) {
+        if let Err(e) = write_interface_metric(row, target, false) {
             log::warn!("RouteGuard suppress metric if{ifindex} -> {target} failed: {e:#}");
             return;
         }
-        self.applied_metric_ifindex = Some(ifindex);
+        self.applied_ifindex = Some(ifindex);
     }
 
-    fn restore_metric(&mut self) -> Result<()> {
+    fn restore(&mut self) -> Result<()> {
         let Some((ifindex, metric, auto)) = self.saved_metric else {
-            self.applied_metric_ifindex = None;
+            self.applied_ifindex = None;
             return Ok(());
         };
-        self.applied_metric_ifindex = None;
-        let mut row = MIB_IPINTERFACE_ROW::default();
-        unsafe { InitializeIpInterfaceEntry(&mut row) };
-        row.Family = AF_INET;
-        row.InterfaceIndex = ifindex;
-        let read = unsafe { GetIpInterfaceEntry(&mut row) };
-        // Adapter was removed or disabled: nothing left to restore; clear state to avoid endless retries.
-        if read == ERROR_NOT_FOUND {
-            self.saved_metric = None;
-            log::info!("RouteGuard skipped metric restore for absent if{ifindex}");
-            return Ok(());
-        }
-        anyhow::ensure!(
-            read == ERROR_SUCCESS,
-            "GetIpInterfaceEntry({ifindex}) failed: {}",
-            read.0
-        );
-        row.SitePrefixLength = 0;
-        row.Metric = metric;
-        row.UseAutomaticMetric = u8::from(auto);
-        let write = unsafe { SetIpInterfaceEntry(&mut row) };
-        anyhow::ensure!(
-            write == ERROR_SUCCESS,
-            "SetIpInterfaceEntry({ifindex}) failed: {}",
-            write.0
-        );
+        self.applied_ifindex = None;
+        let row = match read_interface_row(ifindex) {
+            Ok(row) => row,
+            Err(ERROR_NOT_FOUND) => {
+                self.saved_metric = None;
+                log::info!("RouteGuard skipped metric restore for absent if{ifindex}");
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(anyhow!("GetIpInterfaceEntry({ifindex}) failed: {}", err.0));
+            }
+        };
+        write_interface_metric(row, metric, auto)?;
         self.saved_metric = None;
         log::info!("RouteGuard restored metric if{ifindex} -> {metric} (auto={auto})");
         Ok(())
-    }
-
-    /// 只还原 metric，不动路由：exclusive 模式让位瞬间（有线恢复、WLAN 仍短暂在线）
-    /// 路由是否保留由后续 ensure/teardown 决定，此处仅解除接口压制。
-    pub fn release_metric(&mut self) -> Result<()> {
-        self.restore_metric()
-    }
-
-    /// 全量回滚：删已加路由 + 还原 metric。teardown 后 Guard 可复用。
-    pub fn teardown(&mut self) {
-        for (d, g, i) in self.added.clone() {
-            if let Err(e) = self.delete_route(d, g, i) {
-                log::warn!("RouteGuard teardown {d} failed (kept for retry): {e:#}");
-            }
-        }
-        if let Err(e) = self.restore_metric() {
-            log::warn!("RouteGuard metric restore failed (kept for retry): {e:#}");
-        }
-    }
-}
-
-/// 防御纵深（panic/unwind 亦须回滚）：Guard 离开作用域即 teardown；
-/// 幂等，显式 teardown 后的 Drop 为空操作。
-impl Drop for RouteGuard {
-    fn drop(&mut self) {
-        self.teardown();
     }
 }
 
 impl EgressOps for RouteGuard {
     fn add_route(&mut self, dest: Ipv4Addr, gateway: Ipv4Addr, ifindex: u32) -> Result<()> {
-        let entry = (dest, gateway, ifindex);
-        if !self.added.contains(&entry) {
-            add(dest, gateway, ifindex)?;
-            self.added.push(entry);
-        }
-        Ok(())
+        add_route(dest, gateway, ifindex)
     }
 
     fn delete_route(&mut self, dest: Ipv4Addr, gateway: Ipv4Addr, ifindex: u32) -> Result<()> {
-        del(dest, gateway, ifindex)?;
-        self.added.retain(|row| *row != (dest, gateway, ifindex));
-        Ok(())
+        del_route(dest, gateway, ifindex)
     }
 
     fn suppress_metric(&mut self, ifindex: u32, target: u32) {
-        self.set_standby_metric(ifindex, target);
+        self.suppress(ifindex, target);
     }
 
     fn restore_metric(&mut self, _ifindex: u32) -> Result<()> {
-        self.release_metric()
+        self.restore()
     }
 }
 
@@ -245,9 +189,6 @@ pub fn cleanup_stale(dests: &[Ipv4Addr]) {
         return;
     }
     let n = unsafe { (*table).NumEntries } as usize;
-    // 定长字段 [MIB_IPFORWARD_ROW2; 1] 不能直接索引（>1 条路由即越界 panic，
-    // 与 wlan.rs InterfaceInfo 同一教训——2026-09-10 真机：本机 ~100 条路由，
-    // manager 启动即崩且 tokio 静默吞掉）。用变长视图读整个表。
     let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), n) };
     for row in rows {
         if row.Protocol != MIB_IPPROTO_NETMGMT || row.DestinationPrefix.PrefixLength != 32 {
@@ -259,12 +200,12 @@ pub fn cleanup_stale(dests: &[Ipv4Addr]) {
             row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr
         });
         if dests.contains(&dest_ip) {
-            if let Err(e) = del(dest_ip, hop_ip, row.InterfaceIndex) {
+            if let Err(e) = del_route(dest_ip, hop_ip, row.InterfaceIndex) {
                 log::warn!("cleanup_stale del {dest_ip} failed: {e:#}");
             } else {
                 log::info!("Removed stale /32 route to {dest_ip} via {hop_ip}");
             }
         }
     }
-    unsafe { windows::Win32::NetworkManagement::IpHelper::FreeMibTable(table.cast()) };
+    unsafe { FreeMibTable(table.cast()) };
 }

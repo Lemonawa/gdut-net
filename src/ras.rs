@@ -75,7 +75,7 @@ mod win {
         buf
     }
 
-    /// PCWSTR 指向缓冲首元素；空缓冲退化为 null 指针。
+    /// 非空以 NUL 结尾的 UTF-16 缓冲转 PCWSTR。
     fn as_pw(p: &[u16]) -> PCWSTR {
         PCWSTR(p.as_ptr())
     }
@@ -292,6 +292,7 @@ mod win {
         let mut ret = unsafe { RasEnumConnectionsW(Some(buf.as_mut_ptr()), &mut size, &mut count) };
         if ret == ERROR_BUFFER_TOO_SMALL_RAW {
             buf = vec![mk(); (size as usize) / size_of::<RASCONNW>() + 1];
+            size = (size_of::<RASCONNW>() * buf.len()) as u32;
             ret = unsafe { RasEnumConnectionsW(Some(buf.as_mut_ptr()), &mut size, &mut count) };
         }
         if ret != ERROR_SUCCESS_RAW {
@@ -314,17 +315,13 @@ mod win {
                 return Some(c.hrasconn);
             }
         }
-        // 3. 兜底：任意活跃的宽带 PPPoE 连接（端口被占 756/813 时抢占）
-        if count > 0 {
-            // 优先同设备名（WAN Miniport PPPoE），否则任意首个
-            for c in &buf[..count as usize] {
-                let dev = entry_name_slice(&c.szDeviceName);
-                let dev_s = String::from_utf16_lossy(dev);
-                if dev_s.contains("PPPoE") || dev_s.contains("PPOE") {
-                    return Some(c.hrasconn);
-                }
+        // 3. 兜底：任意活跃的宽带 PPPoE 连接（不误挂无关的 Windows RAS VPN）
+        for c in &buf[..count as usize] {
+            let dev = entry_name_slice(&c.szDeviceName);
+            let dev_s = String::from_utf16_lossy(dev);
+            if dev_s.contains("PPPoE") || dev_s.contains("PPOE") {
+                return Some(c.hrasconn);
             }
-            return Some(buf[0].hrasconn);
         }
         None
     }

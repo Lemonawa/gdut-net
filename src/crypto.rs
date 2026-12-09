@@ -7,9 +7,7 @@ const BLOB_PREFIX: &str = "GDUT1:";
 #[cfg(windows)]
 const ENTROPY_LEN: usize = 32;
 #[cfg(windows)]
-const REG_SUBKEY: &str = r"SOFTWARE\gdut-net";
-#[cfg(windows)]
-const REG_VALUE: &str = "entropy";
+const LEGACY_REG_SUBKEY: &str = r"SOFTWARE\gdut-net";
 
 /// 编码 blob：`GDUT1:<entropy_hex>:<base64(protected)>`。
 pub fn wrap_blob(entropy_hex: &str, protected: &[u8]) -> String {
@@ -51,90 +49,29 @@ mod win {
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
     };
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY,
-        HKEY_LOCAL_MACHINE, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
-        RRF_RT_REG_BINARY,
-    };
+    use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_LOCAL_MACHINE};
 
-    use super::{unwrap_blob, wrap_blob, ENTROPY_LEN, REG_SUBKEY, REG_VALUE};
+    use super::{unwrap_blob, wrap_blob, ENTROPY_LEN, LEGACY_REG_SUBKEY};
     use crate::win32::wide;
-
-    /// PW 指针借用缓冲； SAFETY 注释点约束调用方：指针仅在缓冲存活期间使用。
-    fn pw(buf: &[u16]) -> PCWSTR {
-        PCWSTR(buf.as_ptr())
-    }
 
     fn win32_err(step: &str, code: WIN32_ERROR) -> anyhow::Error {
         anyhow!("{step} failed: error {}", code.0)
     }
 
-    /// 读取 HKLM\SOFTWARE\gdut-net 下 entropy 值；不存在/损坏则生成 32B 随机并写入。
-    pub fn ensure_entropy() -> Result<Vec<u8>> {
-        let subkey = wide(REG_SUBKEY);
-        let value = wide(REG_VALUE);
-
-        let mut buf = [0u8; ENTROPY_LEN];
-        let mut size = buf.len() as u32;
-        let mut vtype = REG_VALUE_TYPE::default();
-        let ret = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                pw(&subkey),
-                pw(&value),
-                RRF_RT_REG_BINARY,
-                Some(&mut vtype),
-                Some(buf.as_mut_ptr().cast()),
-                Some(&mut size),
-            )
-        };
-        if ret == ERROR_SUCCESS && size as usize == ENTROPY_LEN {
-            return Ok(buf.to_vec());
-        }
-
-        let mut entropy = [0u8; ENTROPY_LEN];
-        rand::rng().fill(&mut entropy);
-
-        let mut hkey = HKEY::default();
-        let ret = unsafe {
-            RegCreateKeyExW(
-                HKEY_LOCAL_MACHINE,
-                pw(&subkey),
-                None,
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut hkey,
-                None,
-            )
-        };
-        if ret != ERROR_SUCCESS {
-            return Err(win32_err("RegCreateKeyExW", ret));
-        }
-        let ret = unsafe { RegSetValueExW(hkey, pw(&value), None, REG_BINARY, Some(&entropy)) };
-        let closed = unsafe { RegCloseKey(hkey) };
-        if ret != ERROR_SUCCESS {
-            return Err(win32_err("RegSetValueExW", ret));
-        }
-        if closed != ERROR_SUCCESS {
-            return Err(win32_err("RegCloseKey", closed));
-        }
-        Ok(entropy.to_vec())
-    }
-
-    /// 删除 HKLM\SOFTWARE\gdut-net 整棵键（uninstall 用）；键不存在视为已删除。
+    /// 清理旧版残留的 HKLM\SOFTWARE\gdut-net 键（uninstall 用）；键不存在视为已删除。
     pub fn delete_entropy() -> Result<()> {
-        let ret = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, pw(&wide(REG_SUBKEY))) };
+        let subkey = wide(LEGACY_REG_SUBKEY);
+        let ret = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(subkey.as_ptr())) };
         if ret != ERROR_SUCCESS && ret != ERROR_FILE_NOT_FOUND {
             return Err(win32_err("RegDeleteTreeW", ret));
         }
         Ok(())
     }
 
-    /// DPAPI 机器级加密：随机 32B entropy（注册表存 REG_BINARY）+ CryptProtectData，产 blob。
+    /// DPAPI 机器级加密：每次生成随机 32B salt + CryptProtectData，产 `GDUT1:<hex>:<b64>`。
     pub fn protect(plain: &str) -> Result<String> {
-        let entropy = ensure_entropy()?;
+        let mut entropy = [0u8; ENTROPY_LEN];
+        rand::rng().fill(&mut entropy);
 
         let mut out = CRYPT_INTEGER_BLOB::default();
         let ret = unsafe {
@@ -211,7 +148,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{delete_entropy, ensure_entropy, protect, unprotect};
+pub use win::{delete_entropy, protect, unprotect};
 
 #[cfg(test)]
 mod tests {

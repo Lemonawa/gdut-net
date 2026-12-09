@@ -1,12 +1,15 @@
 //! 安装/修复/启动服务的工作流（后台线程 + 步骤事件 + 失败回滚）。
 
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::service;
-use crate::setup::{config_path, install_dir, SetupArgs};
+use crate::service::{
+    self, capture_prev_service, install_with_rollback, rollback_install, Credential,
+    InstallRequest as ServiceInstallRequest,
+};
+use crate::setup::{config_path, install_dir};
 
 /// 失败回滚实情由 `service` 定义；UI 继续以 `work::RollbackOutcome` 引用。
 pub use crate::service::RollbackOutcome;
@@ -146,28 +149,125 @@ pub(crate) fn kill_tray() {
 }
 
 /// 安装/修复：停旧服务 → 解包 → install_core → shell 集成 → 起服务。
-/// 任一步失败：恢复旧服务路径（或删除新建服务）。
-pub fn spawn_install(
-    tx: Sender<Ev>,
-    args: SetupArgs,
-    student_id: String,
-    password: Option<String>,
-) {
+/// 任一步在发生变更后失败：恢复旧服务注册（或删除新建服务）。
+pub fn spawn_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
     std::thread::Builder::new()
         .name("gdut-net-setup-install".into())
-        .spawn(move || run_install(tx, args, student_id, password))
+        .spawn(move || run_install(tx, student_id, password))
         .expect("Failed to spawn install thread");
 }
 
-fn run_install(tx: Sender<Ev>, args: SetupArgs, student_id: String, password: Option<String>) {
-    super::transaction::run_install(
-        &args,
-        super::transaction::InstallRequest {
-            student_id,
-            password,
+fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
+    // 先校验载荷，坏包绝不停掉旧服务。
+    let entries = match load_payload() {
+        Ok(entries) => entries,
+        Err(error) => {
+            emit(
+                &tx,
+                Ev::Done {
+                    result: Err(format!("{error:#}")),
+                    rollback: RollbackOutcome::NotNeeded,
+                },
+            );
+            return;
+        }
+    };
+    let prev = capture_prev_service();
+    let mut mutated = false;
+    let mut core_rollback = None;
+
+    let result: Result<()> = (|| {
+        step(&tx, STEP_STOP_SERVICE, "停止旧服务");
+        service::stop_service(Duration::from_secs(16))?;
+        mutated = true;
+        kill_tray();
+        step_done(&tx, STEP_STOP_SERVICE, "停止旧服务");
+
+        step(&tx, STEP_UNPACK, "解包文件");
+        let dir = install_dir();
+        unpack_files(&dir, &entries)
+            .with_context(|| format!("Failed to unpack into {}", dir.display()))?;
+        copy_setup_into_install_dir()?;
+        step_done(&tx, STEP_UNPACK, "解包文件");
+
+        step(&tx, STEP_INSTALL_CORE, "写入配置并注册服务");
+        let credential = match password {
+            Some(p) => Credential::Plain(p),
+            None => Credential::KeepExisting,
+        };
+        if let Err(f) = install_with_rollback(
+            ServiceInstallRequest {
+                cfg_path: config_path(),
+                student_id: Some(student_id),
+                credential,
+                service_exe: crate::paths::install_exe(),
+                tray_exe: crate::paths::install_exe(),
+            },
+            &prev,
+        ) {
+            core_rollback = Some(f.rollback);
+            return Err(f.error);
+        }
+        step_done(&tx, STEP_INSTALL_CORE, "写入配置并注册服务");
+
+        step(&tx, STEP_SHELL_INTEGRATION, "创建开始菜单快捷方式");
+        crate::shell::install_shell_integration(&dir, env!("CARGO_PKG_VERSION"))?;
+        step_done(&tx, STEP_SHELL_INTEGRATION, "创建开始菜单快捷方式");
+
+        step(&tx, STEP_START_SERVICE, "启动服务");
+        service::start_service()?;
+        step_done(&tx, STEP_START_SERVICE, "启动服务");
+        Ok(())
+    })();
+
+    let rollback = match result {
+        Ok(()) => RollbackOutcome::NotNeeded,
+        Err(ref error) if !mutated => {
+            log::error!("Install failed before modifying system: {error:#}");
+            RollbackOutcome::NotNeeded
+        }
+        Err(ref error) => match core_rollback {
+            Some(rollback) => rollback,
+            None => {
+                log::error!("Install failed (rolling back): {error:#}");
+                rollback_install(&prev)
+            }
         },
-        tx,
+    };
+    emit(
+        &tx,
+        Ev::Done {
+            result: result.map_err(|e| format!("{e:#}")),
+            rollback,
+        },
     );
+}
+
+fn unpack_files(dir: &std::path::Path, entries: &[crate::payload::Entry]) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+    for entry in entries {
+        let dest = dir.join(&entry.name);
+        std::fs::write(&dest, &entry.data)
+            .with_context(|| format!("Failed to write {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_setup_into_install_dir() -> Result<()> {
+    let self_exe = std::env::current_exe()?;
+    let setup_dest = crate::paths::setup_exe();
+    let same_file = match (
+        std::fs::canonicalize(&self_exe),
+        std::fs::canonicalize(&setup_dest),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same_file {
+        std::fs::copy(&self_exe, &setup_dest)
+            .context("Failed to copy setup exe into install dir")?;
+    }
+    Ok(())
 }
 
 pub fn spawn_uninstall(tx: Sender<Ev>, purge: bool, remove_dir: bool) {
@@ -247,12 +347,7 @@ fn outcome_of(step: service::Step) -> StepOutcome {
     }
 }
 
-/// 读一次服务快照（启动服务页显示拨号结果用）。
-pub fn query_status_once() -> Result<crate::ipc::protocol::StateSnapshot> {
-    crate::ipc::session::status_snapshot()
-}
-
-/// 启动服务并等待连接（≤25s），结果经 Ev 回报。
+/// 启动服务并等待连接（≤25s），复用单条 IPC 会话接收快照，结果经 Ev 回报。
 pub fn spawn_start_service(tx: Sender<Ev>) {
     std::thread::Builder::new()
         .name("gdut-net-setup-start".into())
@@ -262,42 +357,49 @@ pub fn spawn_start_service(tx: Sender<Ev>) {
                 service::start_service()?;
                 step_done(&tx, STEP_START_SERVICE, "启动 gdut-net 服务");
                 step(&tx, STEP_WAIT_DIAL, "等待拨号结果");
-                let deadline = Instant::now() + Duration::from_secs(25);
-                loop {
-                    if let Ok(s) = query_status_once() {
-                        use crate::ipc::protocol::SessionStatus::*;
-                        if s.wired_link_down() || matches!(s.status, Connected | Backoff | AuthFail)
-                        {
-                            step_done(
-                                &tx,
-                                STEP_WAIT_DIAL,
-                                &format!("有线状态（{}）", crate::status::wired_status_zh(&s)),
-                            );
-                            return Ok(());
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let status = rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(25), async {
+                        loop {
+                            let Ok(mut session) = crate::ipc::session::Session::connect().await
+                            else {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                continue;
+                            };
+                            while let Ok(s) = session.next_snapshot().await {
+                                use crate::ipc::protocol::SessionStatus::*;
+                                if s.wired_link_down()
+                                    || matches!(s.status, Connected | Backoff | AuthFail)
+                                {
+                                    return s;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
                         }
+                    })
+                    .await
+                });
+                match status {
+                    Ok(s) => {
+                        step_done(
+                            &tx,
+                            STEP_WAIT_DIAL,
+                            &format!("有线状态（{}）", crate::status::wired_status_zh(&s)),
+                        );
+                        Ok(())
                     }
-                    if Instant::now() >= deadline {
-                        bail!("25s 内未读到服务状态");
-                    }
-                    std::thread::sleep(Duration::from_millis(800));
+                    Err(_) => bail!("25s 内未读到服务状态"),
                 }
             })();
-            match result {
-                Ok(()) => emit(
-                    &tx,
-                    Ev::Done {
-                        result: Ok(()),
-                        rollback: RollbackOutcome::NotNeeded,
-                    },
-                ),
-                Err(e) => emit(
-                    &tx,
-                    Ev::Done {
-                        result: Err(format!("{e:#}")),
-                        rollback: RollbackOutcome::NotNeeded,
-                    },
-                ),
-            }
+            emit(
+                &tx,
+                Ev::Done {
+                    result: result.map_err(|e| format!("{e:#}")),
+                    rollback: RollbackOutcome::NotNeeded,
+                },
+            );
         })
         .expect("Failed to spawn start-service thread");
 }

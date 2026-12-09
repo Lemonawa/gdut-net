@@ -23,14 +23,14 @@
         if (!response.ok) throw new Error('Traffic request failed');
         const { total, rows } = await response.json();
         const count = typeof total === 'string' && /^\d+$/.test(total) ? Number(total) : total;
-        if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(rows) ||
-            rows.length > pageSize) {
+        if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(rows)) {
             throw new Error('Invalid traffic page');
         }
         return { count, rows };
     }
 
     function mb(value) {
+        if (value == null || value === '') return 0;
         if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())) value = Number(value);
         return Number.isFinite(value) && value >= 0 ? value : null;
     }
@@ -54,11 +54,12 @@
     try {
         const first = await loadPage(1);
         addRows(first.rows);
-        const totalPages = Math.min(Math.ceil(first.count / pageSize), maxPages);
-        for (let page = 2; page <= totalPages; page++) {
+        let loaded = first.rows.length;
+        for (let page = 2; loaded < first.count && page <= maxPages; page++) {
             const next = await loadPage(page);
             if (next.rows.length === 0) break;
             addRows(next.rows);
+            loaded += next.rows.length;
         }
         return { start_date, end_date, total_mb, upload_mb, download_mb };
     } catch {

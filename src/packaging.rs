@@ -56,14 +56,8 @@ pub fn pack_into_file(
         entries.push(Entry { name, data });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    let bytes = pack(
-        &setup_bytes,
-        &entries
-            .iter()
-            .map(|e| (e.name.clone(), e.data.clone()))
-            .collect::<Vec<_>>(),
-    )?;
-    if let Some(parent) = out.parent() {
+    let bytes = pack(&setup_bytes, &entries)?;
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(out, bytes).with_context(|| format!("Failed to write {}", out.display()))?;

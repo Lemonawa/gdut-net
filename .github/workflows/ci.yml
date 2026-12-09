@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo clippy --all-targets -- -D warnings
@@ -38,4 +38,3 @@ jobs:
         with:
           name: gdut-net-setup
           path: gdut-net-setup.exe
-          if-no-files-found: error

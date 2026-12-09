@@ -97,14 +97,14 @@ async fn login_inner(
 ) -> anyhow::Result<(u16, String)> {
     let query = build_operator_url(base, user, false)
         .ok_or_else(|| anyhow::anyhow!("Portal login URL must end in /login"))?;
-    let status = billing_request(src_ip, query).await?;
+    let status = billing_request(src_ip, &query).await?;
     match status {
         BillingStatus::Ready => {}
         BillingStatus::ConfirmationRequired => {
             log::info!("Wireless: billing cycle confirmation required");
             let confirm = build_operator_url(base, user, true)
-                .ok_or_else(|| anyhow::anyhow!("Portal login URL must end in /login"))?;
-            if billing_request(src_ip, confirm).await? != BillingStatus::Ready {
+                .expect("base already validated to end with /login");
+            if billing_request(src_ip, &confirm).await? != BillingStatus::Ready {
                 anyhow::bail!("Billing cycle confirmation rejected; login deferred");
             }
             log::info!("Wireless: billing cycle confirmed; waiting 4s before login");
@@ -114,28 +114,30 @@ async fn login_inner(
         BillingStatus::Malformed => anyhow::bail!("Malformed billing cycle status reply"),
     }
     let url = build_login_url(base, user, pass, src_ip, ac_ip);
-    let response = request(src_ip, url)
-        .await
-        .map_err(|_| anyhow::anyhow!("Portal login request failed"))?;
+    let response = request(src_ip, &url).await.map_err(|e| {
+        log::debug!("Wireless: portal login transport failed: {e:#}");
+        anyhow::anyhow!("Portal login request failed")
+    })?;
     Ok((response.status, response.body))
 }
 
-async fn request(src_ip: Ipv4Addr, url: String) -> anyhow::Result<crate::http::Response> {
-    crate::http::get_async(
+async fn request(src_ip: Ipv4Addr, url: &str) -> anyhow::Result<crate::http::Response> {
+    crate::http::get_async(&crate::http::Request {
         url,
-        src_ip,
-        PORTAL_UA,
-        REQUEST_TIMEOUT,
-        64 * 1024,
-        crate::http::ReadPolicy::Complete,
-    )
+        bind_ip: src_ip,
+        user_agent: PORTAL_UA,
+        timeout: REQUEST_TIMEOUT,
+        max_bytes: 64 * 1024,
+        read_mode: crate::http::ReadMode::FullBody,
+    })
     .await
 }
 
-async fn billing_request(src_ip: Ipv4Addr, url: String) -> anyhow::Result<BillingStatus> {
-    let reply = request(src_ip, url)
-        .await
-        .map_err(|_| anyhow::anyhow!("Billing cycle request failed"))?;
+async fn billing_request(src_ip: Ipv4Addr, url: &str) -> anyhow::Result<BillingStatus> {
+    let reply = request(src_ip, url).await.map_err(|e| {
+        log::debug!("Wireless: billing cycle request transport failed: {e:#}");
+        anyhow::anyhow!("Billing cycle request failed")
+    })?;
     if reply.status != 200 {
         anyhow::bail!("Billing cycle request returned HTTP {}", reply.status);
     }
@@ -194,10 +196,14 @@ fn ret_code(v: &serde_json::Value) -> Option<u64> {
     r.as_u64().or_else(|| r.as_str()?.parse().ok())
 }
 
-/// 取 callback(...) 括号内内容；无括号则原样（裸 JSON 兜底）。
+/// 取 callback(...) 括号内内容；裸 JSON（`{...}`）原样返回。
 fn extract_json(body: &str) -> &str {
-    match (body.find('('), body.rfind(')')) {
-        (Some(a), Some(b)) if a < b => &body[a + 1..b],
-        _ => body.trim(),
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return trimmed;
+    }
+    match (trimmed.find('('), trimmed.rfind(')')) {
+        (Some(a), Some(b)) if a < b => &trimmed[a + 1..b],
+        _ => trimmed,
     }
 }

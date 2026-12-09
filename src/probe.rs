@@ -5,7 +5,6 @@
 //! `cargo check --target x86_64-pc-windows-msvc` 验证。
 
 use std::net::Ipv4Addr;
-use std::time::Duration;
 
 /// 单次探测结论：LinkDown 由 watchdog 决定是否重拨。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,12 +12,6 @@ pub enum ProbeVerdict {
     Alive,
     LinkDown,
     Kicked,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProbeCfg {
-    pub interval: Duration,
-    pub http_url: String,
 }
 
 /// HTTP 复核判定：302 且 Location 指向认证页（wlanacip|nexturl|portal）→ 被踢；
@@ -152,25 +145,18 @@ mod win {
 
     const ICMP_TIMEOUT_MS: u32 = 1500;
     const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
-    const HTTP_MAX_RESPONSE: u64 = 16 * 1024;
-
-    /// IPv4 → 网络序 u32（`htonl` 语义；IcmpSendEcho2Ex 的 IP 参数要求）。
-    fn htonl(ip: Ipv4Addr) -> u32 {
-        u32::from(ip).swap_bytes()
-    }
+    const HTTP_MAX_RESPONSE: usize = 16 * 1024;
 
     /// HTTP GET 探测（HTTP/1.0，不跟随重定向），返回 (状态码, Location 小写)。
-    /// 薄包装 `crate::http::get_async`：socket/解析/超时等任何失败 → None + debug 日志；
-    /// AcceptPartial：完整响应头到达即结束；不完整头不能用于判定认证跳转。
     async fn http_get_probe(src_ip: Ipv4Addr, http_url: &str) -> Option<(u16, String)> {
-        match crate::http::get_async(
-            http_url.to_string(),
-            src_ip,
-            "gdut-net-probe",
-            HTTP_TIMEOUT,
-            HTTP_MAX_RESPONSE,
-            crate::http::ReadPolicy::AcceptPartial,
-        )
+        match crate::http::get_async(&crate::http::Request {
+            url: http_url,
+            bind_ip: src_ip,
+            user_agent: "gdut-net-probe",
+            timeout: HTTP_TIMEOUT,
+            max_bytes: HTTP_MAX_RESPONSE,
+            read_mode: crate::http::ReadMode::HeadersOnly,
+        })
         .await
         {
             Ok(r) => Some((r.status, r.location_lower)),
@@ -201,8 +187,8 @@ mod win {
                 None,
                 PIO_APC_ROUTINE::None,
                 None,
-                htonl(src_ip),
-                htonl(gateway),
+                crate::wireless::ipv4_to_s_addr(src_ip),
+                crate::wireless::ipv4_to_s_addr(gateway),
                 payload.as_ptr().cast(),
                 payload.len() as u16,
                 None::<*const IP_OPTION_INFORMATION>,
@@ -213,8 +199,9 @@ mod win {
         };
         // 仅在收到应答（sent > 0）时读取 reply，避免读未写缓冲。
         let alive = if sent > 0 {
-            let status = unsafe { (*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY)).Status };
-            status == 0
+            let reply =
+                unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().cast::<ICMP_ECHO_REPLY>()) };
+            reply.Status == 0
         } else {
             log::debug!("Probe: gateway {gateway} ICMP unreachable (timeout/unreachable)");
             false
@@ -248,18 +235,14 @@ mod win {
             spawn_blocking(move || icmp_gateway_alive(src_ip, icmp_target)),
             http_get_probe(src_ip, http_url),
         );
-        let icmp_ok = Some(icmp.unwrap_or(false));
+        let icmp_ok = icmp.unwrap_or(false);
         let http = http.map(|(status, location)| {
             verdict_from_http(status == 302, crate::http::is_auth_redirect(&location))
         });
-        let verdict = combine(icmp_ok, http);
+        let verdict = combine(Some(icmp_ok), http);
         log::info!(
             "Probe: ICMP {}, HTTP {} -> {verdict:?}",
-            match icmp_ok {
-                Some(true) => "reachable",
-                Some(false) => "unreachable",
-                None => "skipped",
-            },
+            if icmp_ok { "reachable" } else { "unreachable" },
             match http {
                 Some(ProbeVerdict::Kicked) => "kicked",
                 Some(ProbeVerdict::Alive) => "alive",

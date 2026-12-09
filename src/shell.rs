@@ -24,26 +24,33 @@ fn start_menu_dir() -> Result<PathBuf> {
 
 /// 安装 shell 集成：逐个建快捷方式（目标缺失即失败）后写卸载键。
 pub fn install_shell_integration(install_dir: &Path, version: &str) -> Result<()> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
     let dir = start_menu_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
-    for s in SHORTCUTS {
-        let target = install_dir.join(s.target);
-        if !target.exists() {
-            bail!("Shortcut target missing: {}", target.display());
-        }
-        create_shortcut(
-            &dir.join(format!("{}.lnk", s.name)),
-            &target,
-            s.args,
-            s.run_as_admin,
-            s.name,
-        )?;
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() {
+        bail!("CoInitializeEx failed: {hr:?}");
     }
+    let result = (|| -> Result<()> {
+        for s in SHORTCUTS {
+            let target = install_dir.join(s.target);
+            if !target.exists() {
+                bail!("Shortcut target missing: {}", target.display());
+            }
+            let lnk = dir.join(format!("{}.lnk", s.name));
+            create_shortcut_body(&lnk, &target, s.args, s.run_as_admin, s.name)
+                .with_context(|| format!("Failed to create shortcut {}", lnk.display()))?;
+        }
+        Ok(())
+    })();
+    unsafe { CoUninitialize() };
+    result?;
     write_uninstall_key(install_dir, version)
 }
 
 /// 移除开始菜单目录与卸载键；失败仅告警（卸载链不因 shell 集成卡住）。
-pub fn remove_shell_integration() -> Result<()> {
+pub fn remove_shell_integration() {
     if let Ok(dir) = start_menu_dir() {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => log::info!("Removed Start Menu folder {}", dir.display()),
@@ -54,7 +61,6 @@ pub fn remove_shell_integration() -> Result<()> {
     if let Err(e) = delete_uninstall_key() {
         log::warn!("Failed to remove uninstall registry key: {e:#}");
     }
-    Ok(())
 }
 
 /// 延迟删除安装目录：启动后直接退出的 setup 进程无法删掉自己所在的目录，
@@ -69,7 +75,6 @@ pub fn remove_shell_integration() -> Result<()> {
 /// `\"`，而 cmd.exe 不认这种转义——安装路径含空格，引号必须原样到达。
 pub fn schedule_install_dir_removal(dir: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt as _;
-    let dir = dir.to_path_buf();
     let script = format!(
         "@echo off & for /l %i in (1,1,90) do (rmdir /s /q \"{0}\" 2>nul & if not exist \"{0}\" exit /b & ping -n 2 127.0.0.1 >nul)",
         dir.display()
@@ -90,26 +95,6 @@ pub fn installed_version() -> Option<String> {
 }
 
 // ---- COM / registry 胶水 ----
-
-/// 建单个 .lnk：CoInitializeEx/CoUninitialize 严格配对，body 失败也先反初始化再上抛。
-fn create_shortcut(
-    lnk: &Path,
-    target: &Path,
-    args: &str,
-    run_as_admin: bool,
-    description: &str,
-) -> Result<()> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-
-    // S_FALSE（已初始化）与 S_OK 均可；RPC_E_CHANGED_MODE 等其他失败退出。
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if hr.is_err() {
-        bail!("CoInitializeEx failed: {hr:?}");
-    }
-    let result = create_shortcut_body(lnk, target, args, run_as_admin, description);
-    unsafe { CoUninitialize() };
-    result.with_context(|| format!("Failed to create shortcut {}", lnk.display()))
-}
 
 fn create_shortcut_body(
     lnk: &Path,
@@ -169,26 +154,25 @@ fn write_uninstall_key(install_dir: &Path, version: &str) -> Result<()> {
         Some("InstallLocation"),
         &install_dir.to_string_lossy(),
     )?;
+    let main_exe = install_dir.join("gdut-net.exe");
+    let setup_exe = install_dir.join("gdut-net-setup.exe");
     reg::set_string(
         HKEY_LOCAL_MACHINE,
         UNINSTALL_SUBKEY,
         Some("DisplayIcon"),
-        &crate::paths::install_exe().to_string_lossy(),
+        &main_exe.to_string_lossy(),
     )?;
     reg::set_string(
         HKEY_LOCAL_MACHINE,
         UNINSTALL_SUBKEY,
         Some("UninstallString"),
-        &format!("\"{}\" --uninstall", crate::paths::setup_exe().display()),
+        &format!("\"{}\" --uninstall", setup_exe.display()),
     )?;
     reg::set_string(
         HKEY_LOCAL_MACHINE,
         UNINSTALL_SUBKEY,
         Some("QuietUninstallString"),
-        &format!(
-            "\"{}\" --silent --uninstall",
-            crate::paths::setup_exe().display()
-        ),
+        &format!("\"{}\" --silent --uninstall", setup_exe.display()),
     )?;
     for name in ["NoModify", "NoRepair"] {
         reg::set_dword(HKEY_LOCAL_MACHINE, UNINSTALL_SUBKEY, name, 1)?;

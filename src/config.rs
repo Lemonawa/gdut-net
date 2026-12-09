@@ -187,12 +187,23 @@ impl Config {
         if self.account.student_id.trim().is_empty() {
             anyhow::bail!("account.student_id must not be empty");
         }
-        if self.heartbeat.enabled && self.heartbeat.module != HEARTBEAT_MODULE_GDUT {
-            anyhow::bail!(
-                "heartbeat.module only supports \"{}\", got {:?}",
-                HEARTBEAT_MODULE_GDUT,
-                self.heartbeat.module
-            );
+        if self.heartbeat.enabled {
+            if self.heartbeat.module != HEARTBEAT_MODULE_GDUT {
+                anyhow::bail!(
+                    "heartbeat.module only supports \"{}\", got {:?}",
+                    HEARTBEAT_MODULE_GDUT,
+                    self.heartbeat.module
+                );
+            }
+            if self.heartbeat.server.parse::<std::net::Ipv4Addr>().is_err() {
+                anyhow::bail!(
+                    "heartbeat.server must be an IPv4 literal, got {:?}",
+                    self.heartbeat.server
+                );
+            }
+            if self.heartbeat.interval_secs < 5 {
+                anyhow::bail!("heartbeat.interval_secs must be >= 5");
+            }
         }
         if self.dial.probe_interval_secs < 5 {
             anyhow::bail!("dial.probe_interval_secs must be >= 5");
@@ -205,9 +216,11 @@ impl Config {
         }
         let w = &self.wireless;
         if w.enabled {
-            if crate::probe::parse_http_probe_target(&w.portal_url).is_none() {
+            if crate::probe::parse_http_probe_target(&w.portal_url).is_none()
+                || !w.portal_url.ends_with("/login")
+            {
                 anyhow::bail!(
-                    "wireless.portal_url must be http:// + IPv4 literal (with optional port), got {:?}",
+                    "wireless.portal_url must be http:// + IPv4 literal ending in /login, got {:?}",
                     w.portal_url
                 );
             }

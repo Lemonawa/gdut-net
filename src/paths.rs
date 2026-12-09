@@ -12,8 +12,6 @@ pub const CONFIG_PATH: &str = r"C:\ProgramData\gdut-net\config.toml";
 pub const PBK_PATH: &str = r"C:\ProgramData\gdut-net\gdut.pbk";
 /// 日志目录（服务、托盘、安装器共用）。
 pub const LOGS_DIR: &str = r"C:\ProgramData\gdut-net\logs";
-/// 安装目录（发布形态；环境变量缺省值）。
-pub const INSTALL_DIR: &str = r"C:\Program Files\gdut-net";
 
 /// 安装目录：`%ProgramFiles%\gdut-net`（环境变量缺失时回退缺省值）。
 pub fn install_dir() -> PathBuf {

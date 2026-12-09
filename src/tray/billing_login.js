@@ -26,10 +26,11 @@
 
     if (!requiresCode) return { kind: 'automatic' };
     const image = captcha?.querySelector('#codeimage');
-    if (!image?.complete || !image.naturalWidth) return { kind: 'pending' };
+    if (!image) return null;
+    if (!image.complete) return { kind: 'pending' };
     const width = image.naturalWidth;
     const height = image.naturalHeight;
-    if (width > 512 || height > 128 || !height) return null;
+    if (!width || !height || width > 512 || height > 128) return null;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;

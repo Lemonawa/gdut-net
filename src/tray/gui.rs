@@ -5,6 +5,7 @@
 //! 顶部卡面（卡蓝地、学号如卡号、状态章），中部票纸白小票（大字状态、虚线字段
 //! 行、账务与事件流水），底部圈存机软键排。拨号与切换网络模式的命令走 IPC。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +15,7 @@ use eframe::egui::ViewportBuilder;
 use eframe::{NativeOptions, Renderer};
 
 use crate::ipc::commands::CommandSender;
-use crate::ipc::protocol::{Command, HeartbeatStatus, NetMode, StateSnapshot};
+use crate::ipc::protocol::{Command, NetMode, StateSnapshot};
 use crate::status::Primary;
 
 use super::billing::{self, Billing};
@@ -64,7 +65,10 @@ pub(crate) enum GuiState {
     /// 正在创建：single-flight 占位，窗口出现后自会可见。
     Starting,
     /// 窗口线程活着（可能处于隐藏）。
-    Live(egui::Context),
+    Live {
+        ctx: egui::Context,
+        visible: Arc<AtomicBool>,
+    },
     /// 终态：事件循环已结束，无法再显示（附原因）。
     Dead(String),
 }
@@ -88,14 +92,16 @@ pub(crate) fn show_or_focus(
         Err(_) => return, // 锁中毒：无从安全恢复，静默放弃本次显示
     };
     match &*state {
-        // 已存在：显示 + 聚焦。克隆 ctx 后放开锁再做跨线程唤醒。
-        GuiState::Live(ctx) => {
+        // 已存在：显示 + 还原最小化 + 聚焦。克隆 ctx 后放开锁再做跨线程唤醒。
+        GuiState::Live { ctx, visible } => {
             let ctx = ctx.clone();
+            visible.store(true, Ordering::Release);
             drop(state);
             if let Some(tx) = &traffic_active {
                 let _ = tx.send(true);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
             return;
@@ -114,10 +120,10 @@ pub(crate) fn show_or_focus(
     drop(state);
 
     let shared2 = Arc::clone(&shared);
+    let traffic_cleanup = traffic_active.clone();
     let spawned = std::thread::Builder::new()
         .name("gdut-net-gui".into())
         .spawn(move || {
-            // panic 也是退出路径：catch 住后同样落 Dead，绝不把 Starting 留下。
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_window(
                     Arc::clone(&shared2),
@@ -130,6 +136,9 @@ pub(crate) fn show_or_focus(
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("GUI thread panicked")),
             };
+            if let Some(tx) = &traffic_cleanup {
+                let _ = tx.send(false);
+            }
             let reason = match &result {
                 Ok(()) => "window closed".to_string(),
                 Err(e) => format!("{e:#}"),
@@ -138,7 +147,6 @@ pub(crate) fn show_or_focus(
                 log::error!("GUI window exited: {e:#}");
             }
             if let Ok(mut g) = shared2.lock() {
-                // run_native 返回 = 事件循环结束：Ok/Err 都进终态，绝不留 Starting。
                 *g = GuiState::Dead(reason);
             }
         });
@@ -218,17 +226,21 @@ fn run_window(
                     false
                 }
             };
+            let visible = Arc::new(AtomicBool::new(true));
             if let Ok(mut g) = shared.lock() {
-                *g = GuiState::Live(cc.egui_ctx.clone());
+                *g = GuiState::Live {
+                    ctx: cc.egui_ctx.clone(),
+                    visible: Arc::clone(&visible),
+                };
             }
             if let Some(tx) = &traffic_active {
                 let _ = tx.send(true);
             }
-            let (student_id, password_blob) = load_account_identity();
-            // 账务组件（WebView2）按需点击才启动，避免每次开窗常驻 Chromium 进程。
+            let (student_id, password_blob) = load_account_identity().unwrap_or((None, None));
             Ok(Box::new(Gui {
                 snapshot,
                 command_tx,
+                visible,
                 student_id,
                 password_blob,
                 cfg_mtime: config_mtime(),
@@ -288,18 +300,16 @@ fn install_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
 }
 
-/// 账号身份（学号 + 密文指纹）：学号为空视为无卡；改密码也会触发账务重置。
-fn load_account_identity() -> (Option<String>, Option<String>) {
-    match crate::config::Config::load(std::path::Path::new(crate::paths::CONFIG_PATH)) {
-        Ok(c) => (
-            (!c.account.student_id.trim().is_empty()).then_some(c.account.student_id),
-            (!c.account.password_blob.is_empty()).then_some(c.account.password_blob),
-        ),
-        Err(_) => (None, None),
-    }
+/// 账号身份（学号 + 密文指纹）：读取失败返回 None，避免瞬时文件锁把已载入身份清零。
+fn load_account_identity() -> Option<(Option<String>, Option<String>)> {
+    let c = crate::config::Config::load(std::path::Path::new(crate::paths::CONFIG_PATH)).ok()?;
+    Some((
+        (!c.account.student_id.trim().is_empty()).then_some(c.account.student_id),
+        (!c.account.password_blob.is_empty()).then_some(c.account.password_blob),
+    ))
 }
 
-/// 配置 mtime：R4——每帧一次 stat，变化才重读账号身份。
+/// 配置 mtime：变化才重读账号身份。
 fn config_mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(crate::paths::CONFIG_PATH)
         .and_then(|m| m.modified())
@@ -309,45 +319,53 @@ fn config_mtime() -> Option<std::time::SystemTime> {
 struct Gui {
     snapshot: SharedSnapshot,
     command_tx: CommandSender,
-    /// 卡面学号与密文指纹（R4：配置 mtime 变化时重读）。
+    visible: Arc<AtomicBool>,
     student_id: Option<String>,
     password_blob: Option<String>,
     cfg_mtime: Option<std::time::SystemTime>,
     billing: Billing,
     campus_traffic: SharedTraffic,
     traffic_active: Option<Sender<bool>>,
-    /// CJK 字体是否可用；false 时整页英文提示，避免豆腐块。
     font_ok: bool,
-    /// 状态章重盖动效进度（0→1）；状态字变化时归零。
     stamp_t: f32,
-    /// 上一帧的状态字，用于检测"重盖"。
     last_word: Option<String>,
 }
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // 关窗 = 隐藏：取消关闭、窗口留活；同步释放 WebView2 进程并切回后台刷新节拍。
+        // 关窗 = 隐藏：取消关闭、释放 WebView2、切回后台刷新节拍，并停止周期重绘。
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.visible.store(false, Ordering::Release);
             self.billing.release_browser();
             if let Some(tx) = &self.traffic_active {
                 let _ = tx.send(false);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
+        if !self.visible.load(Ordering::Acquire) {
+            return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
 
-        // 修改账号密码后配置变了：mtime 变化才重读（ruling R4）。
+        // 修改账号密码后配置变了：mtime 变化才重读。
         let mtime = config_mtime();
         if mtime != self.cfg_mtime {
-            let (student_id, password_blob) = load_account_identity();
-            if student_id != self.student_id || password_blob != self.password_blob {
+            if let Some((student_id, password_blob)) = load_account_identity() {
+                if student_id != self.student_id || password_blob != self.password_blob {
+                    self.billing = Billing::default();
+                    self.student_id = student_id;
+                    self.password_blob = password_blob;
+                }
+                self.cfg_mtime = mtime;
+            } else if mtime.is_none() {
                 self.billing = Billing::default();
-                self.student_id = student_id;
-                self.password_blob = password_blob;
+                self.student_id = None;
+                self.password_blob = None;
+                self.cfg_mtime = None;
             }
-            self.cfg_mtime = mtime;
         }
         self.billing.poll(&ctx);
 
@@ -386,15 +404,9 @@ impl eframe::App for Gui {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| match snap.as_ref() {
-                            Some(s) => receipt(
-                                ui,
-                                s,
-                                &view,
-                                &self.command_tx,
-                                &mut self.billing,
-                                reading,
-                                body_h,
-                            ),
+                            Some(s) => {
+                                receipt(ui, s, &view, &self.command_tx, &mut self.billing, reading)
+                            }
                             None => service_down(ui, &view, &mut self.billing, reading),
                         });
                 });
@@ -550,10 +562,7 @@ fn status_stamp(ui: &mut egui::Ui, view: &StampView, t: f32) {
 
 // ---- 中部小票 ----
 
-/// 一张小票：大字状态 + 出口、虚线字段行、立即重拨、模式选择、事件流水。
-///
-/// `body_h` 是小票区的固定高度（App 先扣掉软键排）：事件滚动区按“固定内容
-/// 用掉多少、剩多少”精确分配，外层 ScrollArea 只作溢出兜底。
+/// 一张小票：大字状态 + 出口、虚线字段行、立即重拨、模式选择、账务与事件流水。
 fn receipt(
     ui: &mut egui::Ui,
     s: &StateSnapshot,
@@ -561,7 +570,6 @@ fn receipt(
     command_tx: &CommandSender,
     billing: &mut Billing,
     reading: Reading,
-    body_h: f32,
 ) {
     ui.spacing_mut().item_spacing.y = 2.0;
     let margin = egui::Margin::symmetric(18, 0);
@@ -616,32 +624,25 @@ fn receipt(
             });
         });
         ui.add_space(2.0);
-        // 事件流水按剩余高度给滚动区（不是整张小票滚动）；最少 40 保留可读性。
-        let used = ui.min_rect().height();
-        let stream_h = (body_h - used - 2.0).max(40.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(stream_h)
-            .show(ui, |ui| {
-                if s.events.is_empty() {
-                    ui.label(
-                        egui::RichText::new("（暂无事件）")
-                            .color(INK_SECONDARY)
-                            .size(12.0),
-                    );
-                }
-                for line in s.events.iter().rev() {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(line)
-                                .monospace()
-                                .color(INK_SECONDARY)
-                                .size(12.0),
-                        )
-                        .truncate(),
-                    );
-                }
-            });
+        if s.events.is_empty() {
+            ui.label(
+                egui::RichText::new("（暂无事件）")
+                    .color(INK_SECONDARY)
+                    .size(12.0),
+            );
+        }
+        for line in s.events.iter().rev() {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(line)
+                        .monospace()
+                        .color(INK_SECONDARY)
+                        .size(12.0),
+                )
+                .truncate(),
+            );
+        }
+        ui.add_space(6.0);
     });
 }
 
@@ -688,7 +689,7 @@ fn billing_section(ui: &mut egui::Ui, billing: &mut Billing) {
         ui.add_space(2.0);
         let submit = ui
             .horizontal(|ui| {
-                let size = challenge.image.size_vec2();
+                let size = challenge.image.resolution_vec2();
                 let scale = (115.0 / size.x).min(36.0 / size.y);
                 ui.add(egui::Image::new(&challenge.image).fit_to_exact_size(size * scale));
                 let input = ui.add(
@@ -852,29 +853,18 @@ fn status_row(ui: &mut egui::Ui, view: &StampView, reading: Reading) {
                         .size(13.0)
                         .monospace(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let prefix = if matches!(reading, Reading::Previous(_)) {
-                        "上次查询"
-                    } else {
-                        "查询于"
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{prefix} {}（北京时间）",
-                            sample.beijing_time()
-                        ))
-                        .color(INK_SECONDARY)
-                        .size(11.0),
-                    );
-                });
+                if let Some(ts) = reading.timestamp_zh() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(ts).color(INK_SECONDARY).size(11.0));
+                    });
+                }
             }
             Reading::Loading | Reading::Unavailable => {
-                let message = if matches!(reading, Reading::Loading) {
-                    "读取中…"
-                } else {
-                    "暂时无法读取"
-                };
-                ui.label(egui::RichText::new(message).color(INK_SECONDARY).size(12.0));
+                ui.label(
+                    egui::RichText::new(reading.fallback_zh())
+                        .color(INK_SECONDARY)
+                        .size(12.0),
+                );
             }
         }
     });
@@ -882,12 +872,6 @@ fn status_row(ui: &mut egui::Ui, view: &StampView, reading: Reading) {
 
 /// 虚线小票行：一行为一段（label 次级墨色，值墨黑；数字走等宽）。
 fn field_rows(ui: &mut egui::Ui, s: &StateSnapshot) {
-    let heartbeat = match &s.heartbeat {
-        HeartbeatStatus::Off => "关闭".to_string(),
-        HeartbeatStatus::Running => "运行中".to_string(),
-        HeartbeatStatus::Error(e) => format!("错误（{e}）"),
-    };
-    let wireless = wireless_zh(s);
     let rows: [(&str, String, bool); 5] = [
         ("IP", s.ip.clone().unwrap_or_else(|| "—".into()), true),
         ("在线时长", s.uptime_text(), true),
@@ -896,8 +880,8 @@ fn field_rows(ui: &mut egui::Ui, s: &StateSnapshot) {
             s.last_drop_reason.clone().unwrap_or_else(|| "—".into()),
             false,
         ),
-        ("心跳", heartbeat, false),
-        ("无线", wireless, false),
+        ("心跳", crate::status::heartbeat_zh(&s.heartbeat), false),
+        ("无线", crate::status::wireless_zh(&s.wireless), false),
     ];
     egui::Grid::new("receipt_fields")
         .num_columns(2)
@@ -917,16 +901,6 @@ fn field_rows(ui: &mut egui::Ui, s: &StateSnapshot) {
                 ui.end_row();
             }
         });
-}
-
-/// 无线字段的中文短语（含 IP / 错误）。
-fn wireless_zh(s: &StateSnapshot) -> String {
-    let phase = crate::status::wphase_zh(s.wireless.phase);
-    match (&s.wireless.ip, &s.wireless.last_error) {
-        (Some(ip), _) => format!("{phase} {ip}"),
-        (None, Some(e)) => format!("{phase}（{e}）"),
-        _ => phase.to_string(),
-    }
 }
 
 /// 服务未运行页：大字状态 + 说明 + 启动服务（主按钮）。
@@ -1042,29 +1016,17 @@ fn mode_radios(ui: &mut egui::Ui, mode: NetMode, command_tx: &CommandSender) {
         v.widgets.hovered.bg_stroke = egui::Stroke::new(1.5, CARD_BLUE);
         v.widgets.active.bg_stroke = egui::Stroke::new(1.5, CARD_BLUE);
         ui.horizontal(|ui| {
-            if ui
-                .radio(
-                    mode == NetMode::WiredExclusive,
-                    egui::RichText::new("有线优先（自动无线接管）").size(13.0),
-                )
-                .clicked()
-                && mode != NetMode::WiredExclusive
-            {
-                command_tx.send(Command::SetMode {
-                    mode: NetMode::WiredExclusive,
-                });
-            }
-            if ui
-                .radio(
-                    mode == NetMode::WiredPlusStandby,
-                    egui::RichText::new("有线 + 无线备用").size(13.0),
-                )
-                .clicked()
-                && mode != NetMode::WiredPlusStandby
-            {
-                command_tx.send(Command::SetMode {
-                    mode: NetMode::WiredPlusStandby,
-                });
+            for target in [NetMode::WiredExclusive, NetMode::WiredPlusStandby] {
+                if ui
+                    .radio(
+                        mode == target,
+                        egui::RichText::new(crate::status::mode_zh(target)).size(13.0),
+                    )
+                    .clicked()
+                    && mode != target
+                {
+                    command_tx.send(Command::SetMode { mode: target });
+                }
             }
         });
     });
@@ -1116,7 +1078,7 @@ fn open_logs() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::protocol::{SessionStatus, WPhase, WirelessSnapshot};
+    use crate::ipc::protocol::{HeartbeatStatus, SessionStatus, WPhase, WirelessSnapshot};
 
     fn snap(status: SessionStatus, phase: WPhase) -> StateSnapshot {
         StateSnapshot {

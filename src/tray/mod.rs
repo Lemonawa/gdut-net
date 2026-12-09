@@ -16,7 +16,7 @@ mod billing;
 mod campus_traffic;
 mod gui;
 
-use std::sync::mpsc::Sender;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,9 +29,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE};
 
-use crate::ipc::commands::{self, CommandSender};
+use crate::ipc::commands;
 use crate::ipc::protocol::{Command, NetMode, StateSnapshot};
-use crate::ipc::session::{Session, SyncSession};
+use crate::ipc::session::Session;
 use crate::status::Light;
 use crate::win32::{reg, wide};
 
@@ -51,8 +51,8 @@ const SHOW_EVENT_NAME: &str = "gdut-net-tray-show";
 
 /// 单实例判定结果。
 enum Singleton {
-    /// 首个实例：持有内核 mutex，进程退出自动释放。
-    Primary(HANDLE),
+    /// 首个实例：持有内核 mutex，drop 时自动关闭。
+    Primary(Option<OwnedHandle>),
     /// 已有托盘在跑：唤醒它的 GUI 后本进程退出。
     Secondary,
 }
@@ -70,13 +70,10 @@ fn acquire_singleton() -> Singleton {
                 let _ = unsafe { CloseHandle(h) };
                 Singleton::Secondary
             } else {
-                Singleton::Primary(h)
+                Singleton::Primary(Some(unsafe { OwnedHandle::from_raw_handle(h.0) }))
             }
         }
-        Err(e) => {
-            log::warn!("Tray singleton mutex failed (continuing unguarded): {e}");
-            Singleton::Primary(HANDLE::default())
-        }
+        Err(_) => Singleton::Primary(None),
     }
 }
 
@@ -105,26 +102,27 @@ pub fn double_click_entry() -> Result<()> {
     match crate::service::install_state() {
         crate::service::InstallState::Installed { .. } => {
             if crate::service::home_mode_standby() == Some(true) {
-                message_box_home_mode_hint();
+                info_box(
+                    "当前是回家模式：gdut-net 服务已停用，托盘不会常驻。\n\n回校后从开始菜单点\"回校模式\"，服务与托盘都会恢复。",
+                );
                 return Ok(());
             }
-            run_tray(true)
+            run_tray_inner(true, false)
         }
-        // 查询失败（Unknown）走与未安装相同的提示：查不到服务时给安装提示
-        // 无害（重装幂等），误判"已安装"去起托盘则更糟（服务不在，托盘只能空等）。
         crate::service::InstallState::NotInstalled | crate::service::InstallState::Unknown => {
-            message_box_install_hint();
+            info_box(
+                "gdut-net 尚未安装。\n\n请运行安装包 gdut-net-setup.exe，或从开始菜单打开安装程序。",
+            );
             Ok(())
         }
     }
 }
 
-/// 未安装时的中文提示（GUI 场景用户可见，不受"控制台英文"约束）。
-fn message_box_install_hint() {
+/// GUI 场景中文提示框。
+fn info_box(message: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
-    let text =
-        wide("gdut-net 尚未安装。\n\n请运行安装包 gdut-net-setup.exe，或从开始菜单打开安装程序。");
+    let text = wide(message);
     let title = wide("GDUT Net");
     unsafe {
         MessageBoxW(
@@ -134,41 +132,6 @@ fn message_box_install_hint() {
             MB_OK | MB_ICONINFORMATION,
         );
     }
-}
-
-/// 回家模式下双击入口的中文提示（GUI 场景用户可见，不受"控制台英文"约束）。
-fn message_box_home_mode_hint() {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
-
-    let text = wide(
-        "当前是回家模式：gdut-net 服务已停用，托盘不会常驻。\n\n回校后从开始菜单点\"回校模式\"，服务与托盘都会恢复。",
-    );
-    let title = wide("GDUT Net");
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
-
-/// 从泵线程显示/聚焦常驻 GUI：窗口线程活 → 唤醒；否则新建。
-fn show_gui(
-    gui: &GuiShared,
-    snapshot: &SharedSnapshot,
-    command_tx: &CommandSender,
-    traffic: &SharedTraffic,
-    traffic_active: Option<Sender<bool>>,
-) {
-    gui::show_or_focus(
-        Arc::clone(gui),
-        Arc::clone(snapshot),
-        command_tx.clone(),
-        Arc::clone(traffic),
-        traffic_active,
-    );
 }
 
 /// 32x32 RGBA 方块图标（代码生成，无需二进制图片资源）：2px 透明留白，
@@ -289,16 +252,11 @@ pub fn unregister_autostart() -> Result<()> {
 /// `show_gui_at_start=true`（双击入口）：托盘就绪后立刻弹出 GUI。
 /// 已有实例在跑时改为置位命名事件唤出它的窗口，本进程直接退出。
 pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
-    // 先装文件日志（托盘无 stderr），单实例守卫的 warn 也得有落点；
-    // 句柄活到进程退出（泵循环内不 drop），Secondary 分支安装后即退出，无害。
-    let _logger = crate::logging::init_tray_logging(crate::paths::LOGS_DIR, "tray");
-    // 回家模式守卫：回家模式把服务设成"按需"并停掉，但 Windows 可能在下次登录把
-    // 托盘重新拉起来（2026-09-26 实测，见 home_mode 模块注释）——这里自己退出，
-    // 静默、不留图标、不弹 toast。
-    if crate::service::home_mode_standby() == Some(true) {
-        log::info!("Home mode (service on-demand & stopped): tray exits");
-        return Ok(());
-    }
+    run_tray_inner(show_gui_at_start, true)
+}
+
+fn run_tray_inner(show_gui_at_start: bool, check_home_mode: bool) -> Result<()> {
+    // 先拿单实例互斥量并创建唤醒事件，避免二次启动争抢 tray.log 或丢掉唤窗信号。
     let _singleton = match acquire_singleton() {
         Singleton::Primary(h) => h,
         Singleton::Secondary => {
@@ -306,18 +264,38 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
             return Ok(());
         }
     };
+    let wake_event = {
+        let name = wide(SHOW_EVENT_NAME);
+        let raw = unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())) }
+            .context("Failed to create tray show event")?;
+        unsafe { OwnedHandle::from_raw_handle(raw.0) }
+    };
+    let _logger = crate::logging::init_tray_logging(crate::paths::LOGS_DIR, "tray");
+    if check_home_mode && crate::service::home_mode_standby() == Some(true) {
+        log::info!("Home mode (service on-demand & stopped): tray exits");
+        return Ok(());
+    }
     register_aumid();
 
     let snapshot: SharedSnapshot = Arc::new(Mutex::new(None));
 
-    // 菜单在主线程创建；后台线程只经通道送状态文本。
-    // 面孔中文（GUI 场景用户可见）；CLI 输出保持英文。
+    // 菜单在主线程创建；后台线程只经共享快照更新状态。
     let status_item = MenuItem::new(crate::status::status_line_zh(None), false, None);
     let sep1 = PredefinedMenuItem::separator();
-    let mode_exclusive = CheckMenuItem::new("有线优先（自动无线接管）", true, true, None);
-    let mode_standby = CheckMenuItem::new("有线 + 无线备用", true, false, None);
+    let mode_exclusive = CheckMenuItem::new(
+        crate::status::mode_zh(NetMode::WiredExclusive),
+        false,
+        true,
+        None,
+    );
+    let mode_standby = CheckMenuItem::new(
+        crate::status::mode_zh(NetMode::WiredPlusStandby),
+        false,
+        false,
+        None,
+    );
     let sep2 = PredefinedMenuItem::separator();
-    let redial_item = MenuItem::new("立即重拨", true, None);
+    let redial_item = MenuItem::new("立即重拨", false, None);
     let panel_item = MenuItem::new("打开主界面", true, None);
     let sep3 = PredefinedMenuItem::separator();
     let quit_item = MenuItem::new("退出托盘", true, None);
@@ -336,17 +314,12 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
     ])
     .context("Failed to build tray menu")?;
 
-    // 四种状态色图标预先建好；泵线程只做 set_icon 切换（muda/tray-icon
-    // 操作必须留在创建线程）。初值 Down 灰灯，与首个快照到达前的状态一致。
     let icons: Vec<tray_icon::Icon> = IconKind::ALL
         .iter()
         .map(|kind| tray_icon::Icon::from_rgba(icon_rgba(kind.color()), 32, 32))
         .collect::<Result<_, _>>()
         .context("Failed to build tray icons")?;
 
-    // tray-icon 要求：创建图标与跑事件循环必须在同一线程（Windows 上是
-    // win32 消息循环），主线程天然满足。`tray` 必须保活：drop 会移除托盘
-    // 图标。
     let initial_status = crate::status::status_line_zh(None);
     let initial_tooltip = format!("gdut-net — {initial_status}");
     let tray = tray_icon::TrayIconBuilder::new()
@@ -357,14 +330,14 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
                 .context("Failed to pick initial tray icon")?,
         )
         .with_menu(Box::new(menu))
-        // 左键留给日常 GUI；右键原生弹菜单。
         .with_menu_on_left_click(false)
         .with_menu_on_right_click(true)
         .build()
         .map_err(|e| anyhow!("Failed to create tray icon: {e}"))?;
     let mut last_status = initial_status;
     let mut last_mode = NetMode::default();
-    let mut last_can_redial = true;
+    let mut last_service_up = false;
+    let mut last_can_redial = false;
     let mut last_kind = IconKind::Down;
     let mut last_tooltip = initial_tooltip;
 
@@ -378,15 +351,17 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
         })
         .ok();
 
-    // All UI commands use a bounded mailbox and a dedicated transport worker,
-    // so unavailable services cannot stall the UI pump.
     let (command_tx, command_rx) = commands::channel();
     std::thread::Builder::new()
         .name("gdut-net-tray-commands".into())
         .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to create tray command runtime");
             while let Some(batch) = command_rx.recv() {
                 for cmd in batch {
-                    send_cmd_logged(cmd);
+                    send_cmd_logged(&rt, cmd);
                 }
             }
         })
@@ -399,41 +374,34 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
             .context("Failed to start tray IPC thread")?;
     }
 
-    // 命名自动复位事件：二次启动的进程 SetEvent → 本进程 MsgWait 醒来弹 GUI。
-    let wake_event = {
-        let name = wide(SHOW_EVENT_NAME);
-        unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())) }
-            .context("Failed to create tray show event")?
-    };
     let gui: GuiShared = Arc::new(Mutex::new(GuiState::Absent));
-    if show_gui_at_start {
-        show_gui(
-            &gui,
-            &snapshot,
-            &command_tx,
-            &shared_traffic,
+    let open_gui = || {
+        gui::show_or_focus(
+            Arc::clone(&gui),
+            Arc::clone(&snapshot),
+            command_tx.clone(),
+            Arc::clone(&shared_traffic),
             traffic_active.clone(),
         );
+    };
+    if show_gui_at_start {
+        open_gui();
     }
 
     let menu_rx = MenuEvent::receiver();
     let tray_rx = tray_icon::TrayIconEvent::receiver();
+    let wake_handle = HANDLE(wake_event.as_raw_handle());
 
     loop {
-        // 限时泵 + 命名事件：排空 win32 消息后周期醒来，仅在快照/读数变化时同步 UI。
-        let pump = pump_once(Some(Duration::from_millis(250)), Some(&wake_event))?;
-        if pump.woke {
-            log::info!("Show-GUI request received");
-            show_gui(
-                &gui,
-                &snapshot,
-                &command_tx,
-                &shared_traffic,
-                traffic_active.clone(),
-            );
+        match pump_once(Duration::from_millis(250), &wake_handle)? {
+            Pump::Woke => {
+                log::info!("Show-GUI request received");
+                open_gui();
+            }
+            Pump::Quit => break,
+            Pump::Continue => {}
         }
 
-        // 左键单击托盘 → 打开日常 GUI（右键由原生菜单处理）。
         use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
         while let Ok(ev) = tray_rx.try_recv() {
             if let TrayIconEvent::Click {
@@ -442,45 +410,45 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
                 ..
             } = ev
             {
-                show_gui(
-                    &gui,
-                    &snapshot,
-                    &command_tx,
-                    &shared_traffic,
-                    traffic_active.clone(),
-                );
+                open_gui();
             }
         }
+        let mut quit = false;
         while let Ok(event) = menu_rx.try_recv() {
-            if event.id == *mode_exclusive.id() {
-                if last_mode != NetMode::WiredExclusive {
-                    command_tx.send(Command::SetMode {
-                        mode: NetMode::WiredExclusive,
-                    });
-                }
-            } else if event.id == *mode_standby.id() {
-                if last_mode != NetMode::WiredPlusStandby {
-                    command_tx.send(Command::SetMode {
-                        mode: NetMode::WiredPlusStandby,
-                    });
+            if event.id == *mode_exclusive.id() || event.id == *mode_standby.id() {
+                // CheckMenuItem auto-toggles on click; hold the confirmed service mode until echoed.
+                mode_exclusive.set_checked(last_mode == NetMode::WiredExclusive);
+                mode_standby.set_checked(last_mode == NetMode::WiredPlusStandby);
+                let target = if event.id == *mode_exclusive.id() {
+                    NetMode::WiredExclusive
+                } else {
+                    NetMode::WiredPlusStandby
+                };
+                if last_service_up && target != last_mode {
+                    command_tx.send(Command::SetMode { mode: target });
                 }
             } else if event.id == *redial_item.id() {
-                command_tx.send(Command::Redial);
+                if last_can_redial {
+                    command_tx.send(Command::Redial);
+                }
             } else if event.id == *panel_item.id() {
-                show_gui(
-                    &gui,
-                    &snapshot,
-                    &command_tx,
-                    &shared_traffic,
-                    traffic_active.clone(),
-                );
+                open_gui();
             } else if event.id == *quit_item.id() {
-                std::process::exit(0);
+                quit = true;
+                break;
             }
         }
-        // 状态行、模式勾选、启用态、图标与原生 tooltip 均只在值变化时写入 Win32。
+        if quit {
+            break;
+        }
         let reading = campus_traffic::read(&shared_traffic);
         if let Ok(guard) = snapshot.lock() {
+            let service_up = guard.is_some();
+            if service_up != last_service_up {
+                mode_exclusive.set_enabled(service_up);
+                mode_standby.set_enabled(service_up);
+                last_service_up = service_up;
+            }
             let want_status = crate::status::status_line_zh(guard.as_ref());
             if want_status != last_status {
                 status_item.set_text(&want_status);
@@ -492,7 +460,8 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
                 mode_standby.set_checked(mode == NetMode::WiredPlusStandby);
                 last_mode = mode;
             }
-            let can_redial = !guard.as_ref().is_some_and(StateSnapshot::wired_link_down);
+            let can_redial =
+                service_up && !guard.as_ref().is_some_and(StateSnapshot::wired_link_down);
             if can_redial != last_can_redial {
                 redial_item.set_enabled(can_redial);
                 last_can_redial = can_redial;
@@ -512,17 +481,20 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
             }
         }
     }
+    drop(tray);
+    Ok(())
 }
 
 /// Runs only on the command worker. Connection retries never hold the UI pump.
-fn send_cmd_logged(cmd: Command) {
+fn send_cmd_logged(rt: &tokio::runtime::Runtime, cmd: Command) {
     let what = format!("{cmd:?}");
-    let result = match cmd {
-        Command::SetMode { mode } => crate::ipc::session::set_mode_confirmed(mode).map(|_| ()),
-        Command::Redial => {
-            SyncSession::connect().and_then(|mut session| session.send(Command::Redial))
+    let result = rt.block_on(async {
+        let mut session = Session::connect().await?;
+        match cmd {
+            Command::SetMode { mode } => session.set_mode_confirmed(mode).await.map(|_| ()),
+            Command::Redial => session.send(Command::Redial).await,
         }
-    };
+    });
     if let Err(e) = result {
         log::warn!("Failed to send {what} command: {e:#}");
         if matches!(cmd, Command::SetMode { .. }) {
@@ -554,15 +526,21 @@ fn ipc_loop(snapshot: SharedSnapshot) {
         };
 
         loop {
-            let state = match rt.block_on(client.next_snapshot()) {
-                Ok(s) => s,
+            match rt.block_on(client.next_message()) {
+                Ok(crate::ipc::protocol::ServerMsg::State { state }) => {
+                    if let Ok(mut guard) = snapshot.lock() {
+                        *guard = Some(state);
+                    }
+                }
+                Ok(crate::ipc::protocol::ServerMsg::Notify { title, body }) => {
+                    if let Err(e) = crate::notify::toast(&title, &body) {
+                        log::warn!("Failed to show service toast: {e:#}");
+                    }
+                }
                 Err(e) => {
                     log::debug!("Tray status stream disconnected (service stopped?): {e:#}");
                     break;
                 }
-            };
-            if let Ok(mut guard) = snapshot.lock() {
-                *guard = Some(state);
             }
         }
 
@@ -577,30 +555,29 @@ fn ipc_loop(snapshot: SharedSnapshot) {
     }
 }
 
-/// 一拍泵结果：`woke` = 命名事件触发。
-struct Pump {
-    woke: bool,
+/// 一拍泵结果。
+pub(super) enum Pump {
+    Continue,
+    Woke,
+    Quit,
 }
 
-/// 跑一拍 win32 消息泵。`wake` 须为自动复位事件句柄。
-///
-/// 有消息时排空队列并立即返回；无消息时按 `timeout`：
-/// - `None`：`GetMessageW` 无限阻塞等下一条；
-/// - 有值：`MsgWaitForMultipleObjects(QS_ALLINPUT)` 等到超时、有新消息，
-///   或 `wake` 事件置位（跨进程"显示 GUI"请求）。
-fn pump_once(timeout: Option<Duration>, wake: Option<&HANDLE>) -> Result<Pump> {
-    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+/// 跑一拍 win32 消息泵。排空队列后等待超时、新消息或 `wake` 自动复位事件。
+fn pump_once(timeout: Duration, wake: &HANDLE) -> Result<Pump> {
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage,
-        MSG, PM_REMOVE, QS_ALLINPUT,
+        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG,
+        PM_REMOVE, QS_ALLINPUT, WM_QUIT,
     };
 
     let mut processed = false;
     loop {
         let mut msg = MSG::default();
-        let has_msg = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
-        if !has_msg {
+        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             break;
+        }
+        if msg.message == WM_QUIT {
+            return Ok(Pump::Quit);
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -609,36 +586,26 @@ fn pump_once(timeout: Option<Duration>, wake: Option<&HANDLE>) -> Result<Pump> {
         processed = true;
     }
     if processed {
-        return Ok(Pump { woke: false });
+        return Ok(Pump::Continue);
     }
-    match timeout {
-        None => {
-            let mut msg = MSG::default();
-            // 0 = WM_QUIT，-1 = 错误；托盘场景两者都应终止泵。
-            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if ret.0 <= 0 {
-                return Err(anyhow!(
-                    "Win32 message pump exited (GetMessageW = {})",
-                    ret.0
-                ));
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            Ok(Pump { woke: false })
-        }
-        Some(d) => {
-            let timeout_ms = u32::try_from(d.as_millis()).unwrap_or(INFINITE - 1);
-            let handles = wake.map(std::slice::from_ref);
-            let res = unsafe { MsgWaitForMultipleObjects(handles, false, timeout_ms, QS_ALLINPUT) };
-            if res == WAIT_TIMEOUT {
-                return Ok(Pump { woke: false });
-            }
-            // 句柄下标 0 = wake 事件（自动复位会清除信号）；其余为输入待排空。
-            Ok(Pump {
-                woke: res == WAIT_OBJECT_0,
-            })
-        }
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1);
+    let res = unsafe {
+        MsgWaitForMultipleObjects(
+            Some(std::slice::from_ref(wake)),
+            false,
+            timeout_ms,
+            QS_ALLINPUT,
+        )
+    };
+    if res == WAIT_FAILED {
+        return Err(windows::core::Error::from_thread().into());
     }
+    if res == WAIT_TIMEOUT {
+        return Ok(Pump::Continue);
+    }
+    Ok(if res == WAIT_OBJECT_0 {
+        Pump::Woke
+    } else {
+        Pump::Continue
+    })
 }

@@ -82,7 +82,6 @@ pub(crate) struct StepRow {
 }
 
 pub(crate) struct SetupApp {
-    pub(crate) args: SetupArgs,
     pub(crate) state: InstallState,
     pub(crate) font_ok: bool,
     pub(crate) page: Page,
@@ -127,7 +126,6 @@ impl SetupApp {
         };
         let has_existing = crate::service::existing_account(&super::config_path());
         Self {
-            args,
             state,
             font_ok,
             page,
@@ -159,7 +157,6 @@ impl SetupApp {
         self.page = Page::Progress;
         work::spawn_install(
             tx,
-            self.args.clone(),
             self.student_id.trim().to_string(),
             if self.keep_existing {
                 None
@@ -368,6 +365,7 @@ impl SetupApp {
 
     fn progress_page(&mut self, ui: &mut egui::Ui) {
         if let Some(result) = self.drain_events() {
+            self.rx = None;
             self.result = Some(result);
             self.page = if self.uninstalling {
                 Page::UninstallDone
@@ -445,7 +443,7 @@ impl SetupApp {
                         // 回滚实情：只陈述真的发生过的事，不替回滚打包票。
                         match self.rollback.clone() {
                             Some(work::RollbackOutcome::Restored) => {
-                                ui.label("已自动回滚到安装前的状态。");
+                                ui.label("已恢复安装前的服务注册；若程序文件已被覆盖，请重新运行安装程序修复。");
                             }
                             Some(work::RollbackOutcome::RestoredUnknown) => {
                                 ui.colored_label(

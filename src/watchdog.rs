@@ -4,7 +4,6 @@
 //! "Drop"以流量探测为准（不单看 RAS 状态）；`is_connected()==false`
 //! 是可靠的即时掉线信号（上游语义：668 连接不存在归 Disconnected）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -88,10 +87,11 @@ pub struct Watchdog {
     since: Option<SystemTime>,
     probe_fails: u8,
     stable_for: Duration,
+    last_probe_wait: Duration,
     dial_calls: u32,
     last_drop_reason: Option<String>,
     /// IPC Redial 命令置位；run_once 顶部消费后立即 do_dial。
-    redial_requested: AtomicBool,
+    redial_requested: bool,
     /// 以太网链路态：None=未知/无网卡（照常拨号）；Some(false)=拔线，暂停拨号。
     eth_link: Option<bool>,
 }
@@ -113,9 +113,10 @@ impl Watchdog {
             since: None,
             probe_fails: 0,
             stable_for: Duration::ZERO,
+            last_probe_wait: cfg.probe_interval,
             dial_calls: 0,
             last_drop_reason: None,
-            redial_requested: AtomicBool::new(false),
+            redial_requested: false,
             eth_link: None,
         }
     }
@@ -149,14 +150,14 @@ impl Watchdog {
 
     /// 请求立即重拨（IPC Redial 命令）：置一次性标志，下一次
     /// `run_once` 顶部消费并直接 `do_dial`，绕过当前相位的等待/探测。
-    pub fn request_redial(&self) {
-        self.redial_requested.store(true, Ordering::SeqCst);
+    pub fn request_redial(&mut self) {
+        self.redial_requested = true;
     }
 
     /// 状态机单步：非 Connected 相位拨号，Connected 相位探测。
     /// 返回建议等待时长。
     pub async fn run_once(&mut self) -> Duration {
-        if self.redial_requested.swap(false, Ordering::SeqCst) {
+        if std::mem::take(&mut self.redial_requested) {
             log::info!("Manual redial requested, executing immediately");
             // 会话仍活（RAS 层或刚建立）时直接二次 RasDial 会失败并陷入
             // Backoff 死循环：复用掉线路径——挂断 + 状态清理，再拨。
@@ -183,7 +184,8 @@ impl Watchdog {
         match verdict {
             ProbeVerdict::Alive => {
                 self.probe_fails = 0;
-                self.stable_for += self.cfg.probe_interval;
+                self.stable_for += self.last_probe_wait;
+                self.last_probe_wait = self.cfg.probe_interval;
                 if self.stable_for >= STABLE_RESET_AFTER && self.attempts > 0 {
                     log::info!(
                         "Session stable for >= {}s, resetting backoff and redial count (was {} attempts)",
@@ -198,11 +200,13 @@ impl Watchdog {
             bad @ (ProbeVerdict::LinkDown | ProbeVerdict::Kicked) => {
                 self.probe_fails += 1;
                 if self.probe_fails < 2 {
+                    let recheck = self.cfg.probe_interval / 4;
+                    self.last_probe_wait = recheck;
                     log::warn!(
                         "Probe anomaly ({bad:?}), rechecking in {}s",
-                        (self.cfg.probe_interval / 4).as_secs()
+                        recheck.as_secs()
                     );
-                    self.cfg.probe_interval / 4
+                    recheck
                 } else {
                     log::warn!(
                         "Probe failed {} times in a row ({bad:?}), considered dropped, hanging up and redialing",
@@ -241,6 +245,7 @@ impl Watchdog {
                 self.since = Some(SystemTime::now());
                 self.probe_fails = 0;
                 self.stable_for = Duration::ZERO;
+                self.last_probe_wait = self.cfg.probe_interval;
                 self.cfg.probe_interval
             }
             Err(DialError {

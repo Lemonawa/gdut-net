@@ -84,7 +84,9 @@ pub fn cli_test(cfg_path: &Path) -> Result<()> {
             }
             Err(error) => println!("Authentication flow failed (attempt {attempt}/3): {error}"),
         }
-        std::thread::sleep(Duration::from_secs(2));
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
     match reply {
         Some((code, body)) => {

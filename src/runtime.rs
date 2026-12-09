@@ -30,7 +30,7 @@ mod win {
     use std::time::Duration;
 
     use anyhow::{bail, Context, Result};
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::{broadcast, mpsc, watch};
     use tokio::time::sleep;
     use tokio_util::sync::CancellationToken;
 
@@ -46,11 +46,11 @@ mod win {
         WirelessSample, WlanSample,
     };
     use crate::watchdog::{DialError, Dialer, Prober, Watchdog, WatchdogCfg};
-    use crate::wireless::egress::{WirelessEgress, WlanEndpoint};
+    use crate::wireless::egress::WirelessEgress;
     use crate::wireless::portal;
     use crate::wireless::routes::{self, RouteGuard};
     use crate::wireless::wlan;
-    use crate::{crypto, notify, ras};
+    use crate::{crypto, ras};
 
     /// 心跳装配失败后的重试间隔。
     const HEARTBEAT_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -153,8 +153,15 @@ mod win {
 
         async fn hangup(&mut self) {
             if let Some(s) = self.session.take() {
-                if let Err(e) = s.0.hangup() {
-                    log::warn!("Hangup failed (ignored): {e:#}");
+                match tokio::task::spawn_blocking(move || {
+                    let session = s;
+                    session.0.hangup()
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::warn!("Hangup failed (ignored): {e:#}"),
+                    Err(e) => log::warn!("Hangup task join failed: {e}"),
                 }
             }
         }
@@ -330,24 +337,23 @@ mod win {
                     });
                 }
                 Effect::SuppressMetric { ifindex, target } => {
-                    let endpoint = WlanEndpoint {
-                        gateway: Ipv4Addr::UNSPECIFIED,
-                        ifindex,
-                    };
-                    self.egress.suppress_metric(endpoint, target);
+                    self.egress.suppress_metric(ifindex, target);
                 }
                 Effect::ReleaseMetric => {
                     if let Err(e) = self.egress.release_metric() {
-                        log::warn!("Wireless Egress metric restore failed (kept for retry): {e:#}");
+                        log::warn!("Wireless Egress metric restore failed: {e:#}");
                     }
                 }
                 Effect::TeardownRoutes => {
                     if let Err(e) = self.egress.release() {
-                        log::warn!("Wireless Egress release failed (kept for retry): {e:#}");
+                        log::warn!("Wireless Egress release failed: {e:#}");
                     }
                     self.egress_error = None;
                 }
                 Effect::Settle(duration) => {
+                    if self.egress_error.is_some() {
+                        return;
+                    }
                     let wait = sleep(duration);
                     if race_stop {
                         let _ = self.raced(wait).await;
@@ -355,38 +361,32 @@ mod win {
                         wait.await;
                     }
                 }
-                Effect::PortalAuth { src_ip, timeout } => {
+                Effect::PortalAuth { src_ip, timeout: _ } => {
                     if let Some(error) = self.egress_error.take() {
                         self.send(Event::PortalFinished(PortalAttempt::Failed(error)))
                             .await;
                         return;
                     }
-                    // 日志只打基地址，避免为脱敏多构造一份含明文密码的 URL。
                     log::info!(
                         "Wireless: portal login from {} ({})",
                         src_ip,
                         portal::redact_query(&self.portal_url)
                     );
                     let attempt = async {
-                        match tokio::time::timeout(
-                            timeout,
-                            portal::login(
-                                src_ip,
-                                &self.portal_url,
-                                &self.user,
-                                &self.pass,
-                                &self.wlan_ac_ip,
-                            ),
+                        match portal::login(
+                            src_ip,
+                            &self.portal_url,
+                            &self.user,
+                            &self.pass,
+                            &self.wlan_ac_ip,
                         )
                         .await
                         {
-                            Ok(Ok((status, body))) => PortalAttempt::Replied { status, body },
-                            Ok(Err(error)) => {
-                                // login() exposes only fixed English diagnostics, never URLs/reply text.
+                            Ok((status, body)) => PortalAttempt::Replied { status, body },
+                            Err(error) => {
                                 log::warn!("Wireless: portal authentication failed: {error}");
                                 PortalAttempt::Failed(error.to_string())
                             }
-                            Err(_) => PortalAttempt::TimedOut,
                         }
                     };
                     let attempt = if race_stop {
@@ -422,29 +422,27 @@ mod win {
     struct Shell {
         core: Supervisor,
         watchdog: Watchdog,
-        /// Config 副本（Supervisor 持自己的原件）；仅 SetMode 持久化用。
         cfg: Config,
         cfg_path: PathBuf,
         snap_tx: watch::Sender<StateSnapshot>,
-        /// Wireless lane 发送端（worker 未启用时不会收到无线效果）。
-        lane_tx: mpsc::Sender<LaneMsg>,
-        /// Stop 反应收集的无线 teardown 效果（交 worker 不可取消执行）。
+        notify_tx: broadcast::Sender<(String, String)>,
+        lane_tx: Option<mpsc::Sender<LaneMsg>>,
         shutdown_effects: Vec<Effect>,
-        /// 已进入停止流程（Stop 事件已入队/处理中）。
         stopping: bool,
-        /// 核心给的下一次绝对唤醒（单调毫秒）。
         wake_at: Option<u64>,
-        /// 壳侧读取同一单调时钟（与核心 SystemClock 起点差可忽略）。
         clock: SystemClock,
     }
 
     impl Shell {
-        /// Main 车道效果内联执行；返回结果事件（同轮 FIFO 回灌）。
         async fn exec_main(&mut self, effect: Effect) -> Option<Event> {
             match effect {
                 Effect::StepWatchdog => {
                     let delay = self.watchdog.run_once().await;
-                    let ppp_ip = adapter::ppp_adapter_ip().map(|ip| ip.to_string());
+                    let ppp_ip = tokio::task::spawn_blocking(adapter::ppp_adapter_ip)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|ip| ip.to_string());
                     Some(Event::WatchdogStepped(WatchdogStep {
                         delay,
                         session: self.watchdog.view(),
@@ -500,13 +498,8 @@ mod win {
                     None
                 }
                 Effect::Notify { key, title, body } => {
-                    let delivered = match notify::toast(&title, &body) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            log::warn!("Toast failed (ignored): {e:#}");
-                            false
-                        }
-                    };
+                    // 服务跑在 Session 0，无法直接弹 WinRT Toast；通过 IPC 交给用户会话托盘弹出。
+                    let delivered = self.notify_tx.send((title, body)).is_ok();
                     Some(Event::NotifyResult { key, delivered })
                 }
                 other => {
@@ -537,8 +530,11 @@ mod win {
                         Lane::Wireless => {
                             if self.stopping {
                                 self.shutdown_effects.push(effect);
-                            } else if self.lane_tx.send(LaneMsg::Effect(effect)).await.is_err() {
-                                log::warn!("Wireless lane closed, effect dropped");
+                            } else if let Some(lane_tx) = &self.lane_tx {
+                                // 使用 try_send 避免无线 worker 卡死时反压阻塞主服务循环。
+                                if let Err(e) = lane_tx.try_send(LaneMsg::Effect(effect)) {
+                                    log::warn!("Wireless lane unable to accept effect: {e}");
+                                }
                             }
                         }
                     }
@@ -641,25 +637,27 @@ mod win {
         };
         let watchdog = Watchdog::new(dialer, prober, watchdog_cfg);
 
-        // 组合核心 + IPC server：watch 初值即核心组合快照（客户端连上即见）。
-        let core = Supervisor::new(cfg.clone(), SystemClock::new());
+        let clock = SystemClock::new();
+        let core = Supervisor::new(cfg.clone(), clock);
         let (snap_tx, snap_rx) = watch::channel(core.snapshot());
+        let (notify_tx, _) = broadcast::channel(16);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(16);
-        server::spawn_server(snap_rx, cmd_tx, stop.clone());
+        server::spawn_server(snap_rx, notify_tx.clone(), cmd_tx, stop.clone());
 
         // 无线 lane worker（wireless.enabled 且 portal/probe 可解析时 spawn）。
-        let (lane_tx, lane_rx) = mpsc::channel::<LaneMsg>(64);
         let (wl_tx, mut wl_rx) = mpsc::channel::<Event>(64);
+        let mut lane_tx = None;
         let mut worker_handle = None;
         if cfg.wireless.enabled {
             match WirelessWorker::new(&cfg, pass, stop.child_token(), wl_tx) {
                 Ok(mut worker) => {
+                    let (tx, lane_rx) = mpsc::channel::<LaneMsg>(64);
                     worker
                         .egress
                         .own_destinations(&[worker.portal_ip, worker.probe_ip]);
+                    lane_tx = Some(tx);
                     worker_handle = Some(tokio::spawn(worker.run(lane_rx)));
                 }
-                // 核心（Supervisor::new）已对同一失败打 error，这里不重复。
                 Err(e) => log::debug!("{e:#}"),
             }
         }
@@ -670,11 +668,12 @@ mod win {
             cfg,
             cfg_path,
             snap_tx,
+            notify_tx,
             lane_tx,
             shutdown_effects: Vec::new(),
             stopping: false,
             wake_at: None,
-            clock: SystemClock::new(),
+            clock,
         };
 
         // 装配完成事件：核心由此进入运行态（首拍立即调度链路采样 + 拨号）。
@@ -738,16 +737,16 @@ mod win {
             shell.drain(&mut queue).await;
         }
 
-        // 停止握手：worker 的 teardown 效果不可取消；等 worker 退出，
-        // RouteGuard::drop 是最后兜底。
+        // 停止握手：worker 的 teardown 效果不可取消；等 worker 退出。
         let shutdown_effects = std::mem::take(&mut shell.shutdown_effects);
-        if shell
-            .lane_tx
-            .send(LaneMsg::Shutdown(shutdown_effects))
-            .await
-            .is_err()
-        {
-            log::warn!("Wireless lane closed before shutdown; relying on RouteGuard drop");
+        if let Some(lane_tx) = &shell.lane_tx {
+            if lane_tx
+                .send(LaneMsg::Shutdown(shutdown_effects))
+                .await
+                .is_err()
+            {
+                log::warn!("Wireless lane closed before shutdown; relying on WirelessEgress drop");
+            }
         }
         if let Some(handle) = worker_handle.take() {
             match tokio::time::timeout(WORKER_EXIT_TIMEOUT, handle).await {

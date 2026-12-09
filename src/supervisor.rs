@@ -45,6 +45,7 @@ pub trait Clock: Send {
 }
 
 /// 生产时钟：单调毫秒自构造起算；墙钟为 UNIX 秒。
+#[derive(Clone, Copy)]
 pub struct SystemClock {
     start: std::time::Instant,
 }
@@ -90,11 +91,10 @@ pub struct WirelessSample {
     pub wlan: Option<WlanSample>,
 }
 
-/// eportal 认证结果（壳侧执行 `portal_get` 后回灌）。
+/// eportal 认证结果（壳侧执行 `portal::login` 后回灌）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortalAttempt {
     Replied { status: u16, body: String },
-    NoReply,
     TimedOut,
     Failed(String),
 }
@@ -263,7 +263,6 @@ pub struct Supervisor {
     notifications: notification::NotificationLedger,
     // 无线接管
     brain: Option<Brain>,
-    wireless_died: bool,
     wireless_stopped_reported: bool,
     wireless_sample_in_flight: bool,
     wireless_tick_at: u64,
@@ -274,8 +273,6 @@ pub struct Supervisor {
     auth_in_flight: bool,
     probe_in_flight: bool,
     join_since_ms: Option<u64>,
-    portal_ip: Option<Ipv4Addr>,
-    probe_ip: Option<Ipv4Addr>,
 }
 
 impl Supervisor {
@@ -306,7 +303,6 @@ impl Supervisor {
             failing_since_ms: None,
             notifications: notification::NotificationLedger::default(),
             brain: None,
-            wireless_died: false,
             wireless_stopped_reported: false,
             wireless_sample_in_flight: false,
             wireless_tick_at: u64::MAX,
@@ -317,8 +313,6 @@ impl Supervisor {
             auth_in_flight: false,
             probe_in_flight: false,
             join_since_ms: None,
-            portal_ip: None,
-            probe_ip: None,
         };
         if sup.cfg.wireless.enabled {
             match (
@@ -336,8 +330,6 @@ impl Supervisor {
                         sup.cfg.wireless.release_after_secs,
                         sup.cfg.dial.probe_interval_secs,
                     ));
-                    sup.portal_ip = Some(portal_ip);
-                    sup.probe_ip = Some(probe_ip);
                 }
                 _ => {
                     log::error!("Wireless: portal_url/probe_host invalid, manager disabled");
@@ -482,6 +474,7 @@ impl Supervisor {
                 effects.push(Effect::RequestRedial);
                 effects.push(Effect::StepWatchdog);
                 self.watchdog_deadline = None;
+                self.step_pending = false;
             }
             Command::SetMode { mode } => {
                 log::info!("IPC command: set mode {}", mode_text(mode));
@@ -526,11 +519,7 @@ impl Supervisor {
                 log::info!("Ethernet link down at startup, dial paused");
             }
             effects.push(Effect::SetWatchdogLink(next));
-            if next == Some(false) {
-                // 拔线：轮询保持 2s（插线检测 ≤2s）；到点的步进照常由
-                // watchdog 自身门控（R1/R2），此处不豁免也不改 deadline。
-                self.link_poll_at = now + LINK_POLL_MS;
-            } else if old == Some(false) {
+            if next != Some(false) && old == Some(false) {
                 // 插线即拨（I3(c)）。
                 log::info!("Ethernet link restored, redialing immediately");
                 self.events.push(wall, "Ethernet link restored, redialing");
@@ -538,13 +527,9 @@ impl Supervisor {
                 effects.push(Effect::StepWatchdog);
                 self.watchdog_deadline = None;
                 self.step_pending = false;
-                self.link_poll_at = now + LINK_POLL_MS;
-            } else {
-                self.link_poll_at = now + LINK_POLL_MS;
             }
-        } else {
-            self.link_poll_at = now + LINK_POLL_MS;
         }
+        self.link_poll_at = now + LINK_POLL_MS;
 
         // 若这笔采样服务于到点的 watchdog deadline：不论链路态都步进
         // （R1：安全闸在 `Watchdog::do_dial`，拔线时产出 gated 的
@@ -563,23 +548,27 @@ impl Supervisor {
 
         match self.session.status {
             SessionStatus::Backoff | SessionStatus::AuthFail => {
-                let since = *self.failing_since_ms.get_or_insert(now);
-                // 拔线暂停不是失败：此刻 WLAN 可能正在承载，弹凭据提示误导。
+                // 拔线暂停不是失败：清除失败计时器，避免长时间拔线后插线首拨瞬时失败误报。
                 let link_paused = self.eth_link == Some(false)
                     || self.session.last_drop_reason.as_deref() == Some(ETHERNET_LINK_DOWN_REASON);
-                if now.saturating_sub(since) >= REDIAL_FAILING_TOAST_AFTER_MS && !link_paused {
-                    let body = format!(
-                        "Redial failed for {} minutes ({} attempts), check network or credentials",
-                        now.saturating_sub(since) / 60_000,
-                        self.session.redial_attempts
-                    );
-                    self.notifications.maybe_notify(
-                        ToastKey::RedialFailing,
-                        "gdut-net network error",
-                        body,
-                        now,
-                        effects,
-                    );
+                if link_paused {
+                    self.failing_since_ms = None;
+                } else {
+                    let since = *self.failing_since_ms.get_or_insert(now);
+                    if now.saturating_sub(since) >= REDIAL_FAILING_TOAST_AFTER_MS {
+                        let body = format!(
+                            "Redial failed for {} minutes ({} attempts), check network or credentials",
+                            now.saturating_sub(since) / 60_000,
+                            self.session.redial_attempts
+                        );
+                        self.notifications.maybe_notify(
+                            ToastKey::RedialFailing,
+                            "gdut-net network error",
+                            body,
+                            now,
+                            effects,
+                        );
+                    }
                 }
             }
             SessionStatus::Connected => {
@@ -618,11 +607,7 @@ impl Supervisor {
             wlan_ip: wlan.is_some(),
             probe: self.verdict,
         };
-        let action = {
-            let brain = self.brain.as_mut().expect("checked above");
-            brain.set_mode(self.mode);
-            brain.decide(&world)
-        };
+        let action = self.brain.as_mut().expect("checked above").decide(&world);
         if self.handle_action(action, now_secs, wall, effects) {
             self.update_metric(effects);
             // Joining 60s 超时 → 复位重关联（IP/DHCP 迟迟不来的自愈）。
@@ -692,9 +677,6 @@ impl Supervisor {
                     return false;
                 };
                 // I6：Wireless Egress 获取只在 wlan IP+网关齐备时、认证等待之前。
-                if self.portal_ip.is_none() || self.probe_ip.is_none() {
-                    return true;
-                }
                 effects.push(Effect::AcquireWirelessEgress(WlanEndpoint {
                     gateway,
                     ifindex: wlan.ifindex,
@@ -777,7 +759,6 @@ impl Supervisor {
                 PortalAttempt::Replied { status, .. } => {
                     log::warn!("Wireless: portal login rejected or malformed (HTTP {status})");
                 }
-                PortalAttempt::NoReply => log::warn!("Wireless: portal login received no reply"),
                 PortalAttempt::TimedOut => log::warn!("Wireless: portal authentication timed out"),
                 PortalAttempt::Failed(_) => {
                     log::warn!("Wireless: portal authentication flow failed")
@@ -827,7 +808,6 @@ impl Supervisor {
             self.wireless_stopped_reported = true;
         }
         self.brain = None;
-        self.wireless_died = true;
         self.wlan = None;
         self.wireless_ip = None;
         self.verdict = None;
@@ -836,14 +816,12 @@ impl Supervisor {
         self.auth_in_flight = false;
         self.probe_in_flight = false;
         self.join_since_ms = None;
-        // worker 退出时 RouteGuard::drop 已回滚（路由 + metric 的第三出口）。
     }
 
     fn handle_stop(&mut self, wall: u64, effects: &mut Vec<Effect>) {
         self.stopped = true;
-        // 自包含铁律：Stop 反应的效果必须可执行（Hangup 是 Main 不可取消）。
         effects.push(Effect::Hangup);
-        if self.cfg.wireless.enabled && !self.wireless_died && self.brain.is_some() {
+        if self.cfg.wireless.enabled && self.brain.is_some() {
             effects.push(Effect::TeardownRoutes);
             effects.push(Effect::Disassociate);
             if !self.wireless_stopped_reported {
@@ -896,7 +874,6 @@ fn portal_outcome(attempt: &PortalAttempt) -> (bool, String) {
                 (false, format!("unparseable reply (HTTP {status})"))
             }
         },
-        PortalAttempt::NoReply => (false, "no reply".to_string()),
         PortalAttempt::TimedOut => (false, "portal auth timeout".to_string()),
         PortalAttempt::Failed(m) => (false, m.clone()),
     }
