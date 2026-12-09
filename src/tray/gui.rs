@@ -5,6 +5,7 @@
 //! 顶部卡面（卡蓝地、学号如卡号、状态章），中部票纸白小票（大字状态、虚线字段
 //! 行、账务与事件流水），底部圈存机软键排。拨号与切换网络模式的命令走 IPC。
 
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,6 +81,7 @@ pub(crate) fn show_or_focus(
     snapshot: SharedSnapshot,
     command_tx: CommandSender,
     campus_traffic: SharedTraffic,
+    traffic_active: Option<Sender<bool>>,
 ) {
     let mut state = match shared.lock() {
         Ok(g) => g,
@@ -90,6 +92,9 @@ pub(crate) fn show_or_focus(
         GuiState::Live(ctx) => {
             let ctx = ctx.clone();
             drop(state);
+            if let Some(tx) = &traffic_active {
+                let _ = tx.send(true);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
@@ -114,7 +119,13 @@ pub(crate) fn show_or_focus(
         .spawn(move || {
             // panic 也是退出路径：catch 住后同样落 Dead，绝不把 Starting 留下。
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_window(Arc::clone(&shared2), snapshot, command_tx, campus_traffic)
+                run_window(
+                    Arc::clone(&shared2),
+                    snapshot,
+                    command_tx,
+                    campus_traffic,
+                    traffic_active,
+                )
             })) {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("GUI thread panicked")),
@@ -188,6 +199,7 @@ fn run_window(
     snapshot: SharedSnapshot,
     command_tx: CommandSender,
     campus_traffic: SharedTraffic,
+    traffic_active: Option<Sender<bool>>,
 ) -> anyhow::Result<()> {
     eframe::run_native(
         "gdut-net-gui",
@@ -209,18 +221,20 @@ fn run_window(
             if let Ok(mut g) = shared.lock() {
                 *g = GuiState::Live(cc.egui_ctx.clone());
             }
-            let student_id = load_student_id();
-            let mut billing = Billing::default();
-            if font_ok && student_id.is_some() {
-                billing.check(&cc.egui_ctx);
+            if let Some(tx) = &traffic_active {
+                let _ = tx.send(true);
             }
+            let (student_id, password_blob) = load_account_identity();
+            // 账务组件（WebView2）按需点击才启动，避免每次开窗常驻 Chromium 进程。
             Ok(Box::new(Gui {
                 snapshot,
                 command_tx,
                 student_id,
+                password_blob,
                 cfg_mtime: config_mtime(),
-                billing,
+                billing: Billing::default(),
                 campus_traffic,
+                traffic_active,
                 font_ok,
                 stamp_t: 1.0,
                 last_word: None,
@@ -274,15 +288,18 @@ fn install_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
 }
 
-/// 学号：空值视为无卡。
-fn load_student_id() -> Option<String> {
-    crate::config::Config::load(std::path::Path::new(crate::paths::CONFIG_PATH))
-        .ok()
-        .map(|c| c.account.student_id)
-        .filter(|s| !s.trim().is_empty())
+/// 账号身份（学号 + 密文指纹）：学号为空视为无卡；改密码也会触发账务重置。
+fn load_account_identity() -> (Option<String>, Option<String>) {
+    match crate::config::Config::load(std::path::Path::new(crate::paths::CONFIG_PATH)) {
+        Ok(c) => (
+            (!c.account.student_id.trim().is_empty()).then_some(c.account.student_id),
+            (!c.account.password_blob.is_empty()).then_some(c.account.password_blob),
+        ),
+        Err(_) => (None, None),
+    }
 }
 
-/// 配置 mtime：R4——每帧一次 stat，变化才重读学号。
+/// 配置 mtime：R4——每帧一次 stat，变化才重读账号身份。
 fn config_mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(crate::paths::CONFIG_PATH)
         .and_then(|m| m.modified())
@@ -292,11 +309,13 @@ fn config_mtime() -> Option<std::time::SystemTime> {
 struct Gui {
     snapshot: SharedSnapshot,
     command_tx: CommandSender,
-    /// 卡面学号（R4：配置 mtime 变化时重读）。
+    /// 卡面学号与密文指纹（R4：配置 mtime 变化时重读）。
     student_id: Option<String>,
+    password_blob: Option<String>,
     cfg_mtime: Option<std::time::SystemTime>,
     billing: Billing,
     campus_traffic: SharedTraffic,
+    traffic_active: Option<Sender<bool>>,
     /// CJK 字体是否可用；false 时整页英文提示，避免豆腐块。
     font_ok: bool,
     /// 状态章重盖动效进度（0→1）；状态字变化时归零。
@@ -308,8 +327,12 @@ struct Gui {
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // 关窗 = 隐藏：取消关闭、窗口留活；托盘左键（或二次启动）再唤出。
+        // 关窗 = 隐藏：取消关闭、窗口留活；同步释放 WebView2 进程并切回后台刷新节拍。
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.billing.release_browser();
+            if let Some(tx) = &self.traffic_active {
+                let _ = tx.send(false);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -318,10 +341,11 @@ impl eframe::App for Gui {
         // 修改账号密码后配置变了：mtime 变化才重读（ruling R4）。
         let mtime = config_mtime();
         if mtime != self.cfg_mtime {
-            let student_id = load_student_id();
-            if student_id != self.student_id {
+            let (student_id, password_blob) = load_account_identity();
+            if student_id != self.student_id || password_blob != self.password_blob {
                 self.billing = Billing::default();
                 self.student_id = student_id;
+                self.password_blob = password_blob;
             }
             self.cfg_mtime = mtime;
         }
@@ -673,13 +697,13 @@ fn billing_section(ui: &mut egui::Ui, billing: &mut Billing) {
                         .char_limit(16)
                         .hint_text("验证码"),
                 );
-                let enter =
-                    input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                ui.add_enabled_ui(!challenge.answer.trim().is_empty(), |ui| {
-                    soft_key(ui, "查询")
-                })
-                .inner
-                .clicked()
+                let non_empty = !challenge.answer.trim().is_empty();
+                let enter = non_empty
+                    && input.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.add_enabled_ui(non_empty, |ui| soft_key(ui, "查询"))
+                    .inner
+                    .clicked()
                     || enter
             })
             .inner;
@@ -783,8 +807,10 @@ fn billing_fields(ui: &mut egui::Ui, fields: [(&str, Option<String>); 3]) {
 }
 
 fn format_traffic(mb: f64) -> String {
-    if mb >= 1000.0 {
-        format!("{:.2} GB", mb / 1000.0)
+    if !mb.is_finite() || mb < 0.0 {
+        "—".into()
+    } else if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
     } else if mb == 0.0 {
         "0 MB".into()
     } else if mb < 0.01 {
@@ -817,7 +843,7 @@ fn status_row(ui: &mut egui::Ui, view: &StampView, reading: Reading) {
                 .color(INK_SECONDARY)
                 .size(12.0),
         )
-        .on_hover_text("来自广工网信中心首页，托盘在后台持续查询。");
+        .on_hover_text("来自广工网信中心公开数据，窗口打开时每 2 分钟刷新，后台每 5 分钟刷新。");
         match reading {
             Reading::Current(sample) | Reading::Previous(sample) => {
                 ui.label(
@@ -1022,6 +1048,7 @@ fn mode_radios(ui: &mut egui::Ui, mode: NetMode, command_tx: &CommandSender) {
                     egui::RichText::new("有线优先（自动无线接管）").size(13.0),
                 )
                 .clicked()
+                && mode != NetMode::WiredExclusive
             {
                 command_tx.send(Command::SetMode {
                     mode: NetMode::WiredExclusive,
@@ -1033,6 +1060,7 @@ fn mode_radios(ui: &mut egui::Ui, mode: NetMode, command_tx: &CommandSender) {
                     egui::RichText::new("有线 + 无线备用").size(13.0),
                 )
                 .clicked()
+                && mode != NetMode::WiredPlusStandby
             {
                 command_tx.send(Command::SetMode {
                     mode: NetMode::WiredPlusStandby,

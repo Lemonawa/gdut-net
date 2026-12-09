@@ -58,7 +58,6 @@ mod win {
         pub gateway: Option<Ipv4Addr>,
         pub ifindex: u32,
         pub oper_up: bool,
-        pub has_dns: bool,
     }
 
     /// 未启用 is_virtual 过滤前的选择条件（按 IfType/OperStatus 等）。
@@ -106,135 +105,6 @@ mod win {
         None
     }
 
-    /// 把 PPPoE 接口的 IPv4 DNS 置空（netsh 侧）。只做这一件事：
-    /// 2026-09-23 实测二次写回（source=dhcp）会触发 PPP 会话重协商，约 30s 后会话被判 dropped。
-    fn set_ppp_dns_none(name: &str) -> Result<()> {
-        let name_arg = format!("name={name}");
-        let args = [
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            name_arg.as_str(),
-            "source=static",
-            "address=none",
-        ];
-        // Bound the mutating command itself: timeout must kill AND reap netsh,
-        // never leave a detached process that can change DNS after we return.
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-        let mut child = Command::new("netsh")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(e.into());
-                }
-            }
-            if Instant::now() >= deadline {
-                // kill may race a normal exit; wait still reaps the process.
-                let killed = child.kill();
-                let reaped = child.wait();
-                return Err(anyhow!(
-                    "netsh DNS command timed out (kill={killed:?}, wait={reaped:?})"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "netsh {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stdout).trim()
-            ));
-        }
-        Ok(())
-    }
-
-    /// 除 PPP 外是否还有 up 状态的接口带着 DNS（清 PPP DNS 的前置条件）。
-    pub(super) fn other_adapter_has_dns() -> bool {
-        let selector: Box<Selector> = Box::new(|a: &IP_ADAPTER_ADDRESSES_LH| {
-            a.IfType != IF_TYPE_PPP && a.OperStatus == IfOperStatusUp
-        });
-        adapters(&selector)
-            .map(|v| v.iter().any(|a| a.has_dns))
-            .unwrap_or(false)
-    }
-
-    /// DNS observations never change network settings and never delay a dial.
-    /// A stalled OS resolver can occupy at most ONE observer thread process-wide.
-    fn observe_dns() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static OBSERVING: AtomicBool = AtomicBool::new(false);
-        if OBSERVING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            log::debug!("DNS observation already in progress; skipping duplicate");
-            return;
-        }
-        let spawned = std::thread::Builder::new()
-            .name("gdut-dns-observer".into())
-            .spawn(|| {
-                struct Reset;
-                impl Drop for Reset {
-                    fn drop(&mut self) {
-                        OBSERVING.store(false, Ordering::Release);
-                    }
-                }
-                let _reset = Reset;
-                use std::net::{SocketAddr, ToSocketAddrs};
-                match ("www.baidu.com", 443).to_socket_addrs() {
-                    Ok(addresses) => {
-                        let addresses: Vec<_> = addresses.collect();
-                        if addresses.is_empty() {
-                            log::warn!(
-                                "DNS observation after PPP DNS detach returned no addresses"
-                            );
-                        } else {
-                            let aaaa = addresses.iter().any(|a| matches!(a, SocketAddr::V6(_)));
-                            log::info!(
-                                "DNS observation after PPP DNS detach: resolution ok, AAAA={aaaa}"
-                            );
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        "DNS observation after PPP DNS detach failed: {e}; leaving DNS unchanged"
-                    ),
-                }
-            });
-        if let Err(e) = spawned {
-            OBSERVING.store(false, Ordering::Release);
-            log::warn!("Failed to start DNS observer (ignored): {e}");
-        }
-    }
-
-    /// 见 `super::detach_ppp_dns`。
-    pub(super) fn detach_ppp_dns(entry_name: &str) {
-        if !other_adapter_has_dns() {
-            // 物理口没 DNS 时不动 PPP 的，避免把解析清没。
-            log::info!("Skip detaching PPP DNS: no other up adapter carries DNS");
-            return;
-        }
-        if let Err(e) = set_ppp_dns_none(entry_name) {
-            log::warn!("Clear PPP DNS failed ({e:#}); no further DNS writes attempted");
-            return;
-        }
-        // 只观测、不回写：写回会重协商 PPP 会话（见 set_ppp_dns_none 注释）。
-        // 真出问题也只是当前会话，下次拨号 RAS 重新下发即恢复。
-        log::info!("PPP interface '{entry_name}' DNS detached (other up interface carries DNS)");
-        observe_dns();
-    }
-
     /// GetAdaptersAddresses 两次调用法：先探缓冲区大小再正式取。
     pub(super) fn adapters(selector: &Selector) -> Result<Vec<RawAdapter>> {
         let mut size: u32 = 15 * 1024;
@@ -276,7 +146,6 @@ mod win {
                     gateway: gateway_ipv4(a),
                     ifindex: unsafe { a.Anonymous1.Anonymous.IfIndex },
                     oper_up: a.OperStatus == IfOperStatusUp,
-                    has_dns: !a.FirstDnsServerAddress.is_null(),
                 });
             }
             node = a.Next;
@@ -379,19 +248,6 @@ mod win {
 #[cfg(windows)]
 pub fn physical_adapter() -> Result<AdapterInfo> {
     win::physical_adapter()
-}
-
-/// 拨号成功后卸掉 PPP 接口的 IPv4 DNS（DNS 交给物理口）。
-///
-/// 2026-09-23 真机实测：PPP 接口只要带着 RAS 下发的 DNS，Windows DNS 客户端就不向应用层
-/// 交付 AAAA（`ping -6`/`curl -6`/`getaddrinfo` 全空，而 `nslookup` 正常）；清空后立刻恢复，
-/// 重拨后 RAS 重新下发即再次失效——所以每次拨号成功后都要卸一次。
-/// 只在**别的 up 接口确实带 DNS** 时才清（否则不动）；清完用 getaddrinfo 复核，只记录结论、
-/// **不主动写回**——二次 netsh 写会触发 PPP 会话重协商（2026-09-23 实测 30s 后 dropped 触发回滚），
-/// 真出问题也只是当前会话，下次拨号 RAS 会重新下发 DNS 自愈。
-#[cfg(windows)]
-pub fn detach_ppp_dns(entry_name: &str) {
-    win::detach_ppp_dns(entry_name)
 }
 
 /// 取 PPPoE 会话适配器的 IPv4（拨号成功后）。

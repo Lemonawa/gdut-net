@@ -281,173 +281,25 @@ mod win {
         })
     }
 
-    /// Config/PBK bytes plus the previous RAS credential. Capture before any
-    /// installation writes; the decrypted password stays in memory only.
-    pub struct InstallBackup {
-        files: crate::setup::file_backup::FileBackup,
-        cfg: Config,
-        old_password: Option<String>,
-        had_entry: bool,
-        autostart: crate::setup::registry_backup::RegistryBackup,
-    }
-
-    impl InstallBackup {
-        pub fn capture(cfg_path: &Path) -> Result<Self> {
-            let had_config = cfg_path.exists();
-            let cfg = if had_config {
-                Config::load(cfg_path)?
-            } else {
-                Config::default()
-            };
-            let had_entry = dial_entry_exists(&cfg)?;
-            // With an orphan PBK we cannot recover its credential reliably.
-            // Refuse before changing it rather than promise an unsafe rollback.
-            if had_entry && !had_config {
-                bail!(
-                    "Existing dial phonebook has no config; restore its config before installing"
-                );
-            }
-            let old_password = if had_entry {
-                Some(
-                    crate::crypto::unprotect(&cfg.account.password_blob)
-                        .context("Cannot back up existing dial credentials")?,
-                )
-            } else {
-                None
-            };
-            let files = crate::setup::file_backup::FileBackup::capture([
-                cfg_path.to_path_buf(),
-                PathBuf::from(&cfg.dial.pbk_path),
-            ])?;
-            Ok(Self {
-                files,
-                cfg,
-                old_password,
-                had_entry,
-                autostart: crate::setup::registry_backup::RegistryBackup::capture(
-                    windows::Win32::System::Registry::HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Run",
-                    &["gdut-net-tray"],
-                )?,
-            })
-        }
-
-        pub fn restore(&self) -> Result<()> {
-            let mut failures = Vec::new();
-            // A fresh installation may have written a credential outside the
-            // PBK. Clear it while the new entry still exists, before removal.
-            if !self.had_entry {
-                match dial_entry_exists(&self.cfg) {
-                    Ok(true) => {
-                        if let Err(e) = clear_install_credentials(&self.cfg) {
-                            failures.push(format!("Failed to clear new RAS credentials: {e:#}"));
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        failures.push(format!("Failed to inspect new RAS credentials: {e:#}"))
-                    }
-                }
-            }
-            if let Err(e) = self.autostart.restore() {
-                failures.push(format!("Failed to restore tray autostart: {e:#}"));
-            }
-            if let Err(e) = self.files.restore() {
-                failures.push(format!("{e:#}"));
-            }
-            if let Some(password) = &self.old_password {
-                if let Err(e) = crate::ras::set_credentials(
-                    &self.cfg.dial.pbk_path,
-                    &self.cfg.dial.entry_name,
-                    &self.cfg.account.student_id,
-                    password,
-                ) {
-                    failures.push(format!("Failed to restore previous RAS credentials: {e:#}"));
-                }
-            }
-            anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
-            Ok(())
-        }
-    }
-
-    fn dial_entry_exists(cfg: &Config) -> Result<bool> {
-        if !Path::new(&cfg.dial.pbk_path).exists() {
-            return Ok(false);
-        }
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-        use windows::Win32::NetworkManagement::Rras::RasValidateEntryNameW;
-        let pbk = crate::win32::wide(&cfg.dial.pbk_path);
-        let entry = crate::win32::wide(&cfg.dial.entry_name);
-        let code = unsafe { RasValidateEntryNameW(PCWSTR(pbk.as_ptr()), PCWSTR(entry.as_ptr())) };
-        if code == ERROR_ALREADY_EXISTS.0 {
-            return Ok(true);
-        }
-        anyhow::ensure!(code == 0, "Cannot inspect existing RAS entry: {code}");
-        Ok(false)
-    }
-
-    fn clear_install_credentials(cfg: &Config) -> Result<()> {
-        use windows::core::PCWSTR;
-        use windows::Win32::NetworkManagement::Rras::{
-            RASCM_Password, RASCM_UserName, RasSetCredentialsW, RASCREDENTIALSW,
-        };
-        let credential = RASCREDENTIALSW {
-            dwSize: std::mem::size_of::<RASCREDENTIALSW>() as u32,
-            dwMask: RASCM_UserName | RASCM_Password,
-            ..Default::default()
-        };
-        let pbk = crate::win32::wide(&cfg.dial.pbk_path);
-        let entry = crate::win32::wide(&cfg.dial.entry_name);
-        let code = unsafe {
-            RasSetCredentialsW(
-                PCWSTR(pbk.as_ptr()),
-                PCWSTR(entry.as_ptr()),
-                &credential,
-                true,
-            )
-        };
-        anyhow::ensure!(code == 0, "RasSetCredentialsW(clear) failed: {code}");
-        Ok(())
-    }
-
-    /// 安装核心；失败立即按 `prev` 回滚，把回滚实情一并回报（CLI 与 setup 共用）。
+    /// 安装核心；失败立即按 `prev` 回滚服务注册，把回滚实情一并回报（CLI 与 setup 共用）。
     pub fn install_with_rollback(
         req: InstallRequest,
         prev: &PrevService,
     ) -> Result<InstallOutcome, InstallFailure> {
-        // 回滚要用本次请求的配置路径：`install_core` 会 move 掉 req。
-        if matches!(prev, PrevService::Unknown) {
-            return Err(InstallFailure {
-                error: anyhow!(
-                    "Cannot safely back up service state; retry when service status is available"
-                ),
-                rollback: RollbackOutcome::NotNeeded,
-            });
-        }
         let cfg_path = req.cfg_path.clone();
-        let backup = InstallBackup::capture(&cfg_path).map_err(|error| InstallFailure {
-            error,
-            rollback: RollbackOutcome::NotNeeded,
-        })?;
         match install_core(req) {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 log::error!("Install failed (rolling back): {error:#}");
-                let restored = backup.restore();
-                let service_rollback = rollback_install(prev, &cfg_path);
-                let rollback = match restored {
-                    Ok(()) => service_rollback,
-                    Err(e) => RollbackOutcome::Failed(format!("{e:#}")),
-                };
+                let rollback = rollback_install(prev, &cfg_path);
                 Err(InstallFailure { error, rollback })
             }
         }
     }
 
     /// Capture original command line, start type and whether it was running.
-    /// Query failures or transitional states are Unknown; installation refuses
-    /// to change a service whose prior state cannot be recovered safely.
+    /// Transitional states (StartPending/StopPending/Paused) still have readable
+    /// config and must not block repair/reinstallation.
     pub fn capture_prev_service() -> PrevService {
         let Ok(manager) =
             ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -458,20 +310,24 @@ mod win {
             SERVICE_NAME,
             ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS,
         ) {
-            Ok(service) => match (service.query_config(), service.query_status()) {
-                (Ok(cfg), Ok(status))
-                    if matches!(
-                        status.current_state,
-                        ServiceState::Running | ServiceState::Stopped
-                    ) =>
-                {
+            Ok(service) => match service.query_config() {
+                Ok(cfg) => {
+                    let was_running = service
+                        .query_status()
+                        .map(|s| {
+                            matches!(
+                                s.current_state,
+                                ServiceState::Running | ServiceState::StartPending
+                            )
+                        })
+                        .unwrap_or(false);
                     PrevService::Known {
                         command: cfg.executable_path,
                         start_type: cfg.start_type,
-                        was_running: status.current_state == ServiceState::Running,
+                        was_running,
                     }
                 }
-                _ => PrevService::Unknown,
+                Err(_) => PrevService::Unknown,
             },
             Err(windows_service::Error::Winapi(e))
                 if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
@@ -960,7 +816,9 @@ mod win {
                 let existing = manager
                     .open_service(
                         SERVICE_NAME,
-                        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS,
+                        ServiceAccess::CHANGE_CONFIG
+                            | ServiceAccess::QUERY_STATUS
+                            | ServiceAccess::STOP,
                     )
                     .context("Service already exists, failed to open")?;
                 let _ = existing.stop();
@@ -1007,12 +865,6 @@ mod win {
                 PCWSTR::null(),
             )
         }?;
-        Ok(())
-    }
-
-    /// 安装失败回滚：把服务重新指回旧 exe（不重写配置）。
-    pub fn restore_service_path(cfg_path: &Path, service_exe: &Path) -> Result<()> {
-        create_service(cfg_path, service_exe)?;
         Ok(())
     }
 
@@ -1089,11 +941,11 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     capture_prev_service, delete_service, existing_account, home_mode_standby, install,
-    install_core, install_state, install_with_rollback, restore_service_path, rollback_install,
-    rollback_line_en, service_main, start_service, stop_service, uninstall, uninstall_core,
-    Credential, InstallBackup, InstallFailure, InstallOutcome, InstallRequest, InstallState,
-    PrevService, PurgeStep, RollbackOutcome, Step, UninstallReport, STEP_UNINSTALL_AUTOSTART,
-    STEP_UNINSTALL_ENTROPY, STEP_UNINSTALL_EVENT_SOURCE, STEP_UNINSTALL_SERVICE,
+    install_core, install_state, install_with_rollback, rollback_install, rollback_line_en,
+    service_main, start_service, stop_service, uninstall, uninstall_core, Credential,
+    InstallFailure, InstallOutcome, InstallRequest, InstallState, PrevService, PurgeStep,
+    RollbackOutcome, Step, UninstallReport, STEP_UNINSTALL_AUTOSTART, STEP_UNINSTALL_ENTROPY,
+    STEP_UNINSTALL_EVENT_SOURCE, STEP_UNINSTALL_SERVICE,
 };
 
 #[cfg(windows)]

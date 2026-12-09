@@ -15,9 +15,8 @@
 mod billing;
 mod campus_traffic;
 mod gui;
-mod hover_tip;
 
-use std::sync::mpsc;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,7 +37,6 @@ use crate::win32::{reg, wide};
 
 use campus_traffic::{Reading, SharedTraffic};
 use gui::{GuiShared, GuiState};
-use hover_tip::HoverTip;
 
 /// 后台线程 connect 失败后的重试间隔。
 const CONNECT_RETRY: Duration = Duration::from_secs(3);
@@ -162,12 +160,14 @@ fn show_gui(
     snapshot: &SharedSnapshot,
     command_tx: &CommandSender,
     traffic: &SharedTraffic,
+    traffic_active: Option<Sender<bool>>,
 ) {
     gui::show_or_focus(
         Arc::clone(gui),
         Arc::clone(snapshot),
         command_tx.clone(),
         Arc::clone(traffic),
+        traffic_active,
     );
 }
 
@@ -307,7 +307,6 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
         }
     };
     register_aumid();
-    hover_tip::use_physical_screen_coords();
 
     let snapshot: SharedSnapshot = Arc::new(Mutex::new(None));
 
@@ -348,35 +347,29 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
     // tray-icon 要求：创建图标与跑事件循环必须在同一线程（Windows 上是
     // win32 消息循环），主线程天然满足。`tray` 必须保活：drop 会移除托盘
     // 图标。
+    let initial_status = crate::status::status_line_zh(None);
+    let initial_tooltip = format!("gdut-net — {initial_status}");
     let tray = tray_icon::TrayIconBuilder::new()
-        .with_tooltip(format!(
-            "gdut-net — {}",
-            crate::status::status_line_zh(None)
-        ))
+        .with_tooltip(&initial_tooltip)
         .with_icon(
             icon_for(&icons, IconKind::Down)
                 .cloned()
                 .context("Failed to pick initial tray icon")?,
         )
         .with_menu(Box::new(menu))
-        // 左键留给日常 GUI；右键仍弹原生菜单。
+        // 左键留给日常 GUI；右键原生弹菜单。
         .with_menu_on_left_click(false)
-        .with_menu_on_right_click(false)
+        .with_menu_on_right_click(true)
         .build()
         .map_err(|e| anyhow!("Failed to create tray icon: {e}"))?;
+    let mut last_status = initial_status;
+    let mut last_mode = NetMode::default();
+    let mut last_can_redial = true;
     let mut last_kind = IconKind::Down;
-    let mut hover_tip = HoverTip::new(windows::Win32::Foundation::HWND(tray.window_handle()))
-        .and_then(|tip| {
-            // Only one tooltip should appear. On failure keep the shell tooltip active.
-            tray.set_tooltip(None::<&str>)?;
-            Ok(tip)
-        })
-        .map_err(|e| log::warn!("Live tray tooltip unavailable: {e:#}"))
-        .ok();
-    let mut last_tooltip = String::new();
-    let mut clicked_while_hovering = false;
+    let mut last_tooltip = initial_tooltip;
+
     let shared_traffic = SharedTraffic::default();
-    let hover_updates = campus_traffic::start(&shared_traffic)
+    let traffic_active = campus_traffic::start(&shared_traffic)
         .map_err(|e| {
             log::warn!("Failed to start campus traffic worker: {e:#}");
             if let Ok(mut shared) = shared_traffic.lock() {
@@ -384,19 +377,9 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
             }
         })
         .ok();
-    let mut fast_refresh = false;
-    let mut update_refresh = |fast| {
-        if fast_refresh != fast {
-            if let Some(updates) = &hover_updates {
-                let _ = updates.send(fast);
-            }
-            fast_refresh = fast;
-        }
-    };
 
-    // Status updates return to the pump; all UI commands use a bounded mailbox
-    // and a dedicated transport worker, so unavailable services cannot stall it.
-    let (status_tx, status_rx) = mpsc::channel::<String>();
+    // All UI commands use a bounded mailbox and a dedicated transport worker,
+    // so unavailable services cannot stall the UI pump.
     let (command_tx, command_rx) = commands::channel();
     std::thread::Builder::new()
         .name("gdut-net-tray-commands".into())
@@ -410,10 +393,9 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
         .context("Failed to start tray command worker")?;
     {
         let snapshot = Arc::clone(&snapshot);
-        let status_tx = status_tx.clone();
         std::thread::Builder::new()
             .name("gdut-net-tray-ipc".into())
-            .spawn(move || ipc_loop(snapshot, status_tx))
+            .spawn(move || ipc_loop(snapshot))
             .context("Failed to start tray IPC thread")?;
     }
 
@@ -425,89 +407,95 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
     };
     let gui: GuiShared = Arc::new(Mutex::new(GuiState::Absent));
     if show_gui_at_start {
-        show_gui(&gui, &snapshot, &command_tx, &shared_traffic);
+        show_gui(
+            &gui,
+            &snapshot,
+            &command_tx,
+            &shared_traffic,
+            traffic_active.clone(),
+        );
     }
 
     let menu_rx = MenuEvent::receiver();
     let tray_rx = tray_icon::TrayIconEvent::receiver();
 
     loop {
-        // 限时泵 + 命名事件：排空 win32 消息后让主线程周期醒来，处理菜单/
-        // 托盘事件与跨线程通道（均可能无对应 win32 消息可排）。
-        let pump = pump_once(Some(Duration::from_millis(200)), Some(&wake_event))?;
+        // 限时泵 + 命名事件：排空 win32 消息后周期醒来，仅在快照/读数变化时同步 UI。
+        let pump = pump_once(Some(Duration::from_millis(250)), Some(&wake_event))?;
         if pump.woke {
             log::info!("Show-GUI request received");
-            show_gui(&gui, &snapshot, &command_tx, &shared_traffic);
+            show_gui(
+                &gui,
+                &snapshot,
+                &command_tx,
+                &shared_traffic,
+                traffic_active.clone(),
+            );
         }
 
-        // 左键单击托盘 → 打开日常 GUI（菜单已改为只右键弹）。
+        // 左键单击托盘 → 打开日常 GUI（右键由原生菜单处理）。
         use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
         while let Ok(ev) = tray_rx.try_recv() {
             if let TrayIconEvent::Click {
-                button,
+                button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = ev
             {
-                clicked_while_hovering = true;
-                if let Some(tip) = &mut hover_tip {
-                    tip.hide();
-                }
-                match button {
-                    MouseButton::Left => show_gui(&gui, &snapshot, &command_tx, &shared_traffic),
-                    MouseButton::Right => {
-                        update_refresh(false);
-                        tray.show_menu();
-                    }
-                    MouseButton::Middle => {}
-                }
+                show_gui(
+                    &gui,
+                    &snapshot,
+                    &command_tx,
+                    &shared_traffic,
+                    traffic_active.clone(),
+                );
             }
         }
-        let anchor = hover_tip::anchor_if_hovered(&tray);
-        if anchor.is_none() {
-            clicked_while_hovering = false;
-        }
-        let anchor = anchor.filter(|_| !clicked_while_hovering);
-        update_refresh(anchor.is_some());
-        let reading = campus_traffic::read(&shared_traffic);
         while let Ok(event) = menu_rx.try_recv() {
             if event.id == *mode_exclusive.id() {
-                command_tx.send(Command::SetMode {
-                    mode: NetMode::WiredExclusive,
-                });
+                if last_mode != NetMode::WiredExclusive {
+                    command_tx.send(Command::SetMode {
+                        mode: NetMode::WiredExclusive,
+                    });
+                }
             } else if event.id == *mode_standby.id() {
-                command_tx.send(Command::SetMode {
-                    mode: NetMode::WiredPlusStandby,
-                });
+                if last_mode != NetMode::WiredPlusStandby {
+                    command_tx.send(Command::SetMode {
+                        mode: NetMode::WiredPlusStandby,
+                    });
+                }
             } else if event.id == *redial_item.id() {
                 command_tx.send(Command::Redial);
             } else if event.id == *panel_item.id() {
-                show_gui(&gui, &snapshot, &command_tx, &shared_traffic);
+                show_gui(
+                    &gui,
+                    &snapshot,
+                    &command_tx,
+                    &shared_traffic,
+                    traffic_active.clone(),
+                );
             } else if event.id == *quit_item.id() {
                 std::process::exit(0);
             }
         }
-        // IPC 线程送来的最新文本（只保留最后一条即可）。
-        let mut latest = None;
-        while let Ok(text) = status_rx.try_recv() {
-            latest = Some(text);
-        }
-        if let Some(text) = latest {
-            status_item.set_text(text);
-        }
-        // 快照缓存兜底刷新（文本通道丢消息时也能收敛）：状态行、模式勾选、
-        // tooltip、图标，都是变了才 set（幂等，且避免每拍 syscall 抖动）。
+        // 状态行、模式勾选、启用态、图标与原生 tooltip 均只在值变化时写入 Win32。
+        let reading = campus_traffic::read(&shared_traffic);
         if let Ok(guard) = snapshot.lock() {
             let want_status = crate::status::status_line_zh(guard.as_ref());
-            if status_item.text() != want_status {
+            if want_status != last_status {
                 status_item.set_text(&want_status);
+                last_status = want_status;
             }
             let mode = guard.as_ref().map_or_else(NetMode::default, |s| s.mode);
-            mode_exclusive.set_checked(mode == NetMode::WiredExclusive);
-            mode_standby.set_checked(mode == NetMode::WiredPlusStandby);
+            if mode != last_mode {
+                mode_exclusive.set_checked(mode == NetMode::WiredExclusive);
+                mode_standby.set_checked(mode == NetMode::WiredPlusStandby);
+                last_mode = mode;
+            }
             let can_redial = !guard.as_ref().is_some_and(StateSnapshot::wired_link_down);
-            if redial_item.is_enabled() != can_redial {
+            if can_redial != last_can_redial {
                 redial_item.set_enabled(can_redial);
+                last_can_redial = can_redial;
             }
             let kind = icon_kind(guard.as_ref());
             if kind != last_kind {
@@ -518,17 +506,9 @@ pub fn run_tray(show_gui_at_start: bool) -> Result<()> {
                 }
                 last_kind = kind;
             }
-            match (&mut hover_tip, anchor) {
-                (Some(tip), Some(anchor)) => {
-                    tip.show(anchor, &format!("{want_status}\n{}", reading.tooltip()));
-                }
-                (Some(tip), None) => tip.hide(),
-                (None, _) => {
-                    let text = format!("gdut-net — {want_status}\n{}", reading.tooltip());
-                    if text != last_tooltip && tray.set_tooltip(Some(&text)).is_ok() {
-                        last_tooltip = text;
-                    }
-                }
+            let tooltip = format!("gdut-net — {last_status}\n{}", reading.tooltip());
+            if tooltip != last_tooltip && tray.set_tooltip(Some(&tooltip)).is_ok() {
+                last_tooltip = tooltip;
             }
         }
     }
@@ -552,19 +532,9 @@ fn send_cmd_logged(cmd: Command) {
     }
 }
 
-/// 后台线程主体：循环连接 IPC → 收快照更新缓存并送状态文本 → 断开则
-/// toast 后重试。所有 MenuItem 操作由泵线程完成，本线程不碰 muda。
-fn ipc_loop(snapshot: SharedSnapshot, status_tx: mpsc::Sender<String>) {
-    let push_text = |snapshot: &SharedSnapshot| {
-        let text = snapshot
-            .lock()
-            .ok()
-            .map(|g| crate::status::status_line_zh(g.as_ref()));
-        if let Some(text) = text {
-            let _ = status_tx.send(text);
-        }
-    };
-
+/// 后台线程主体：循环连接 IPC → 收快照更新缓存 → 断开则 toast 后重试。
+/// 所有 MenuItem 操作由泵线程完成，本线程不碰 muda。
+fn ipc_loop(snapshot: SharedSnapshot) {
     // 托盘线程无全局 runtime，NamedPipeClient::open 要求 Handle::current()
     // 必须在 runtime 上下文内（tokio-1.53 named_pipe.rs:1005）。整条 IPC
     // 回路复用同一个 current_thread runtime，避免每次建 runtime。
@@ -594,17 +564,15 @@ fn ipc_loop(snapshot: SharedSnapshot, status_tx: mpsc::Sender<String>) {
             if let Ok(mut guard) = snapshot.lock() {
                 *guard = Some(state);
             }
-            push_text(&snapshot);
         }
 
-        // 服务断开：通知用户、清缓存与文本，回到重试连接循环。
-        if let Err(e) = crate::notify::toast("gdut-net", "gdut-net service stopped") {
+        // 服务断开：通知用户、清缓存，回到重试连接循环。
+        if let Err(e) = crate::notify::toast("GDUT Net", "后台服务已停止") {
             log::warn!("Failed to toast service stopped: {e}");
         }
         if let Ok(mut guard) = snapshot.lock() {
             *guard = None;
         }
-        push_text(&snapshot);
         std::thread::sleep(CONNECT_RETRY);
     }
 }

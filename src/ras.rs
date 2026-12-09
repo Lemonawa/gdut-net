@@ -38,7 +38,6 @@ mod tests {
 #[cfg(windows)]
 mod win {
     use std::mem::size_of;
-    use std::path::Path;
     use std::thread::sleep;
     use std::time::Duration;
 
@@ -48,12 +47,13 @@ mod win {
     use windows::Win32::NetworkManagement::Rras::{
         self, ET_Optional, RASCM_Password, RASCM_UserName, RASCS_Disconnected,
         RASEO_RemoteDefaultGateway, RASET_Broadband, RASFP_Ppp, RASNP_Ip, RASNP_Ipv6, RasDialW,
-        RasEnumConnectionsW, RasGetConnectStatusW, RasGetEntryPropertiesW, RasGetErrorStringW,
-        RasHangUpW, RasSetCredentialsW, RasSetEntryPropertiesW, HRASCONN, RASCONNSTATUSW, RASCONNW,
+        RasEnumConnectionsW, RasGetConnectStatusW, RasGetErrorStringW, RasHangUpW,
+        RasSetCredentialsW, RasSetEntryPropertiesW, HRASCONN, RASCONNSTATUSW, RASCONNW,
         RASCREDENTIALSW, RASDIALPARAMSW, RASENTRYW,
     };
 
     use super::{classify, ErrKind};
+    use crate::win32::wide as wide_nul;
 
     /// 会话状态：Connected 涵盖真连接与中间态（守护层靠探针复核真伪）。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,45 +117,22 @@ mod win {
             ..RASENTRYW::default()
         };
 
-        let pbk_buf = wide(pbk, pbk.len() + 1);
-        let name_buf = wide(name, name.len() + 1);
-        let pbk_ptr = as_pw(&pbk_buf);
-        let name_ptr = as_pw(&name_buf);
-        let ret =
-            unsafe { RasSetEntryPropertiesW(pbk_ptr, name_ptr, &entry, entry.dwSize, None, 0) };
-        if ret == 0 {
-            return Ok(());
+        let pbk_buf = wide_nul(pbk);
+        let name_buf = wide_nul(name);
+        let ret = unsafe {
+            RasSetEntryPropertiesW(
+                as_pw(&pbk_buf),
+                as_pw(&name_buf),
+                &entry,
+                entry.dwSize,
+                None,
+                0,
+            )
+        };
+        if ret != 0 {
+            return Err(ras_err("RasSetEntryPropertiesW", ret));
         }
-        // An update can keep a usable entry. A failed first install has none.
-        if ret == Rras::ERROR_FEATURE_DEPRECATED && Path::new(pbk).is_file() {
-            let mut existing = RASENTRYW {
-                dwSize: entry.dwSize,
-                ..RASENTRYW::default()
-            };
-            let mut size = existing.dwSize;
-            let read = unsafe {
-                RasGetEntryPropertiesW(
-                    pbk_ptr,
-                    name_ptr,
-                    Some(&mut existing),
-                    &mut size,
-                    None,
-                    None,
-                )
-            };
-            if read == 0
-                && existing.dwType == entry.dwType
-                && existing.dwEncryptionType == entry.dwEncryptionType
-                && existing.dwfOptions & entry.dwfOptions == entry.dwfOptions
-                && existing.dwfNetProtocols & entry.dwfNetProtocols == entry.dwfNetProtocols
-            {
-                log::warn!(
-                    "RasSetEntryPropertiesW returned 816; keeping existing IPv4/IPv6 PPPoE entry"
-                );
-                return Ok(());
-            }
-        }
-        Err(ras_err("RasSetEntryPropertiesW", ret))
+        Ok(())
     }
 
     /// 写入条目凭据（用户名 + 密码，存入凭据管理器）。
@@ -168,8 +145,8 @@ mod win {
             ..RASCREDENTIALSW::default()
         };
 
-        let pbk = wide(pbk, pbk.len() + 1);
-        let name_buf = wide(name, name.len() + 1);
+        let pbk = wide_nul(pbk);
+        let name_buf = wide_nul(name);
         let ret = unsafe { RasSetCredentialsW(as_pw(&pbk), as_pw(&name_buf), &cred, false) };
         if ret != 0 {
             return Err(ras_err("RasSetCredentialsW", ret));
@@ -276,7 +253,7 @@ mod win {
         };
 
         let mut handle = HRASCONN::default();
-        let pbk = wide(pbk, pbk.len() + 1);
+        let pbk = wide_nul(pbk);
         let ret = unsafe { RasDialW(None, as_pw(&pbk), &params, 0, None, &mut handle) };
         if ret != 0 {
             // RAS can return a live handle even on failure. Release it before retrying.
@@ -370,10 +347,6 @@ mod win {
         })
     }
 
-    #[allow(dead_code)]
-    fn pbk_eq(buf: &[u16], pbk: &[u16]) -> bool {
-        pbk_eq_ci(buf, pbk)
-    }
     /// RasDial 失败：Auth 走守护层 AuthFail 长退避，Other 带码走指数退避。
     #[derive(Debug, thiserror::Error)]
     pub enum RasError {

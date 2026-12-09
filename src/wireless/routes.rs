@@ -65,7 +65,7 @@ fn del(dest: Ipv4Addr, gw: Ipv4Addr, ifindex: u32) -> Result<()> {
     Ok(())
 }
 
-fn set_metric(ifindex: u32, metric: u32) -> Result<()> {
+fn set_metric(ifindex: u32, metric: u32, auto: bool) -> Result<()> {
     let mut row = MIB_IPINTERFACE_ROW::default();
     unsafe { InitializeIpInterfaceEntry(&mut row) };
     row.Family = AF_INET;
@@ -77,7 +77,7 @@ fn set_metric(ifindex: u32, metric: u32) -> Result<()> {
     // 已知坑：IPv4 Set 前必须 SitePrefixLength=0（MSDN 明示）。
     row.SitePrefixLength = 0;
     row.Metric = metric;
-    row.UseAutomaticMetric = 0;
+    row.UseAutomaticMetric = u8::from(auto);
     let err = unsafe { SetIpInterfaceEntry(&mut row) };
     if err != ERROR_SUCCESS {
         return Err(anyhow!("SetIpInterfaceEntry({ifindex}) failed: {}", err.0));
@@ -143,7 +143,7 @@ impl RouteGuard {
             }
             self.saved_metric = Some((ifindex, row.Metric, row.UseAutomaticMetric != 0));
         }
-        if let Err(e) = set_metric(ifindex, target) {
+        if let Err(e) = set_metric(ifindex, target, false) {
             log::warn!("RouteGuard suppress metric if{ifindex} -> {target} failed: {e:#}");
             return;
         }
@@ -155,31 +155,34 @@ impl RouteGuard {
             self.applied_metric_ifindex = None;
             return Ok(());
         };
-        // Either part failing keeps the original state for the next cleanup.
         self.applied_metric_ifindex = None;
-        set_metric(ifindex, metric)?;
-        if auto {
-            let mut row = MIB_IPINTERFACE_ROW::default();
-            unsafe { InitializeIpInterfaceEntry(&mut row) };
-            row.Family = AF_INET;
-            row.InterfaceIndex = ifindex;
-            let read = unsafe { GetIpInterfaceEntry(&mut row) };
-            anyhow::ensure!(
-                read == ERROR_SUCCESS,
-                "Read automatic metric if{ifindex} failed: {}",
-                read.0
-            );
-            row.SitePrefixLength = 0;
-            row.UseAutomaticMetric = 1;
-            let write = unsafe { SetIpInterfaceEntry(&mut row) };
-            anyhow::ensure!(
-                write == ERROR_SUCCESS,
-                "Restore automatic metric if{ifindex} failed: {}",
-                write.0
-            );
+        let mut row = MIB_IPINTERFACE_ROW::default();
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.Family = AF_INET;
+        row.InterfaceIndex = ifindex;
+        let read = unsafe { GetIpInterfaceEntry(&mut row) };
+        // Adapter was removed or disabled: nothing left to restore; clear state to avoid endless retries.
+        if read == ERROR_NOT_FOUND {
+            self.saved_metric = None;
+            log::info!("RouteGuard skipped metric restore for absent if{ifindex}");
+            return Ok(());
         }
+        anyhow::ensure!(
+            read == ERROR_SUCCESS,
+            "GetIpInterfaceEntry({ifindex}) failed: {}",
+            read.0
+        );
+        row.SitePrefixLength = 0;
+        row.Metric = metric;
+        row.UseAutomaticMetric = u8::from(auto);
+        let write = unsafe { SetIpInterfaceEntry(&mut row) };
+        anyhow::ensure!(
+            write == ERROR_SUCCESS,
+            "SetIpInterfaceEntry({ifindex}) failed: {}",
+            write.0
+        );
         self.saved_metric = None;
-        log::info!("RouteGuard restored metric if{ifindex} -> {metric}");
+        log::info!("RouteGuard restored metric if{ifindex} -> {metric} (auto={auto})");
         Ok(())
     }
 

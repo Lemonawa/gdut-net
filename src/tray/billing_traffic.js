@@ -8,7 +8,8 @@
     const now = Date.now();
     const start_date = date.format(now - 6 * 86400000);
     const end_date = date.format(now);
-    const pageSize = 10;
+    const pageSize = 100;
+    const maxPages = 20;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
 
@@ -23,7 +24,7 @@
         const { total, rows } = await response.json();
         const count = typeof total === 'string' && /^\d+$/.test(total) ? Number(total) : total;
         if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(rows) ||
-            rows.length !== Math.max(0, Math.min(pageSize, count - (pageNumber - 1) * pageSize))) {
+            rows.length > pageSize) {
             throw new Error('Invalid traffic page');
         }
         return { count, rows };
@@ -53,9 +54,10 @@
     try {
         const first = await loadPage(1);
         addRows(first.rows);
-        for (let page = 2; page <= Math.ceil(first.count / pageSize); page++) {
+        const totalPages = Math.min(Math.ceil(first.count / pageSize), maxPages);
+        for (let page = 2; page <= totalPages; page++) {
             const next = await loadPage(page);
-            if (next.count !== first.count) return null;
+            if (next.rows.length === 0) break;
             addRows(next.rows);
         }
         return { start_date, end_date, total_mb, upload_mb, download_mb };

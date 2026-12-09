@@ -24,6 +24,20 @@ pub fn cli_test(cfg_path: &Path) -> Result<()> {
     wlan::associate(&cfg.wireless.profile).context(
         "Failed to associate (profile missing? connect to the SSID manually once to create it)",
     )?;
+    // 自包含 Wireless Egress + WLAN 断开守卫：从关联成功起生效，DHCP 超时也自动回滚。
+    let mut wireless_egress = egress::WirelessEgress::new(routes::RouteGuard::new());
+    wireless_egress.own_destinations(&[portal_ip]);
+    struct Teardown(egress::WirelessEgress<routes::RouteGuard>);
+    impl Drop for Teardown {
+        fn drop(&mut self) {
+            if let Err(e) = self.0.release() {
+                log::warn!("Wireless test cleanup failed (will retry on drop): {e:#}");
+            }
+            let _ = wlan::disassociate();
+        }
+    }
+    let mut teardown = Teardown(wireless_egress);
+
     let deadline = Instant::now() + WAIT_IP;
     let adapter = loop {
         if let Some(a) = adapter::wlan_adapter() {
@@ -42,19 +56,6 @@ pub fn cli_test(cfg_path: &Path) -> Result<()> {
         adapter.ipv4, gw, adapter.ifindex
     );
 
-    // 自包含 Wireless Egress：结束即释放（含失败路径）。
-    let mut wireless_egress = egress::WirelessEgress::new(routes::RouteGuard::new());
-    wireless_egress.own_destinations(&[portal_ip]);
-    struct Teardown(egress::WirelessEgress<routes::RouteGuard>);
-    impl Drop for Teardown {
-        fn drop(&mut self) {
-            if let Err(e) = self.0.release() {
-                log::warn!("Wireless test cleanup failed (will retry on drop): {e:#}");
-            }
-            let _ = wlan::disassociate();
-        }
-    }
-    let mut teardown = Teardown(wireless_egress);
     let settle = teardown.0.acquire(egress::WlanEndpoint {
         gateway: gw,
         ifindex: adapter.ifindex,
@@ -62,27 +63,20 @@ pub fn cli_test(cfg_path: &Path) -> Result<()> {
     println!("Waiting {}ms for route propagation ...", settle.as_millis());
     std::thread::sleep(settle);
 
-    let url = portal::build_login_url(
-        &cfg.wireless.portal_url,
-        &cfg.account.student_id,
-        &pass,
-        adapter.ipv4,
-        &cfg.wireless.wlan_ac_ip,
-    );
-    println!("GET {}", portal::redact_query(&url));
+    println!("GET {}", portal::redact_query(&cfg.wireless.portal_url));
     // 绑源 SYN 偶发被丢（diag 2026-09-10）：单次尝试不可靠，连试三次。
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let mut reply = None;
     for attempt in 1..=3 {
-        let r = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(portal::login(
-                adapter.ipv4,
-                &cfg.wireless.portal_url,
-                &cfg.account.student_id,
-                &pass,
-                &cfg.wireless.wlan_ac_ip,
-            ));
+        let r = rt.block_on(portal::login(
+            adapter.ipv4,
+            &cfg.wireless.portal_url,
+            &cfg.account.student_id,
+            &pass,
+            &cfg.wireless.wlan_ac_ip,
+        ));
         match r {
             Ok(r) => {
                 reply = Some(r);

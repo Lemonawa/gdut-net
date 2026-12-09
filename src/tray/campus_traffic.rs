@@ -13,18 +13,20 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 // Same series and five-minute step as https://nic.gdut.edu.cn/js/netChart.js.
 const QUERY: &str = r#"max(irate(ifHCOutOctets{job="广工大核心"}[20m]))*8"#;
 const STEP: Duration = Duration::from_secs(300);
-const HOVER_REFRESH: Duration = Duration::from_secs(5);
-const BACKGROUND_REFRESH: Duration = Duration::from_secs(15);
-const RETRY: Duration = Duration::from_secs(30);
+// Prometheus step is 5 minutes: poll every 2 min while GUI is open, 5 min in background.
+const ACTIVE_REFRESH: Duration = Duration::from_secs(120);
+const BACKGROUND_REFRESH: Duration = Duration::from_secs(300);
+const RETRY: Duration = Duration::from_secs(60);
 const MAX_AGE: Duration = Duration::from_secs(900);
+/// Allow small local-vs-server clock drift without rejecting fresh samples.
+const CLOCK_SKEW_SECS: u64 = 120;
 const MAX_BODY: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,8 +37,7 @@ pub(super) struct Sample {
 
 impl Sample {
     pub fn rate(&self) -> String {
-        // The homepage uses binary scaling for its "G/S" axis.
-        format!("{:.2} Gibit/s", self.bps / 1024_f64.powi(3))
+        format!("{:.2} Gbps", self.bps / 1_000_000_000.0)
     }
 
     pub fn beijing_time(&self) -> String {
@@ -72,9 +73,8 @@ impl Reading {
     fn fresh_at(self, now: u64) -> Self {
         match self {
             Self::Current(sample) | Self::Previous(sample)
-                if now
-                    .checked_sub(sample.at)
-                    .is_none_or(|age| age > MAX_AGE.as_secs()) =>
+                if sample.at > now.saturating_add(CLOCK_SKEW_SECS)
+                    || now.saturating_sub(sample.at) > MAX_AGE.as_secs() =>
             {
                 Self::Unavailable
             }
@@ -113,13 +113,15 @@ pub(super) fn start(shared: &SharedTraffic) -> Result<Sender<bool>> {
     std::thread::Builder::new()
         .name("gdut-net-campus-traffic".into())
         .spawn(move || {
-            let mut hovered = false;
+            let mut active = false;
             let mut reading = Reading::Loading;
+            let mut client: Option<HttpClient> = None;
             loop {
-                reading = match fetch() {
+                reading = match fetch(&mut client) {
                     Ok(sample) => Reading::Current(sample),
                     Err(error) => {
                         log::debug!("Campus traffic query failed: {error:#}");
+                        client = None;
                         reading.after_failure()
                     }
                 };
@@ -132,9 +134,9 @@ pub(super) fn start(shared: &SharedTraffic) -> Result<Sender<bool>> {
                 let finished_at = Instant::now();
                 loop {
                     let wait =
-                        refresh_interval(reading, hovered).saturating_sub(finished_at.elapsed());
+                        refresh_interval(reading, active).saturating_sub(finished_at.elapsed());
                     match changes.recv_timeout(wait) {
-                        Ok(value) => hovered = value,
+                        Ok(value) => active = value,
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -144,9 +146,9 @@ pub(super) fn start(shared: &SharedTraffic) -> Result<Sender<bool>> {
     Ok(tx)
 }
 
-fn refresh_interval(reading: Reading, hovered: bool) -> Duration {
-    match (reading, hovered) {
-        (Reading::Current(_), true) => HOVER_REFRESH,
+fn refresh_interval(reading: Reading, active: bool) -> Duration {
+    match (reading, active) {
+        (Reading::Current(_), true) => ACTIVE_REFRESH,
         (Reading::Current(_), false) => BACKGROUND_REFRESH,
         _ => RETRY,
     }
@@ -156,14 +158,18 @@ fn epoch_seconds() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn fetch() -> Result<Sample> {
+fn fetch(client: &mut Option<HttpClient>) -> Result<Sample> {
     let end = epoch_seconds()?;
     let start = end.saturating_sub(MAX_AGE.as_secs());
     let body = serde_json::json!({
         "query": QUERY, "start": start, "end": end, "step": STEP.as_secs(),
     })
     .to_string();
-    parse_sample(&post(body.as_bytes())?, start, end)
+    let http = match client {
+        Some(existing) => existing,
+        None => client.insert(HttpClient::open()?),
+    };
+    parse_sample(&http.post(body.as_bytes())?)
 }
 
 #[derive(Deserialize)]
@@ -181,26 +187,33 @@ struct Matrix {
 
 #[derive(Deserialize)]
 struct Series {
-    values: Vec<(u64, String)>,
+    // Prometheus timestamps may be integer or floating-point seconds.
+    values: Vec<(f64, String)>,
 }
 
-fn parse_sample(body: &[u8], start: u64, end: u64) -> Result<Sample> {
+fn parse_sample(body: &[u8]) -> Result<Sample> {
     let reply: Reply = serde_json::from_slice(body)?;
     ensure!(
         reply.status == "success" && reply.data.result_type == "matrix",
         "Invalid campus traffic response"
     );
-    // The chart's max aggregation has exactly one series and reports outbound traffic.
-    let [series] = reply.data.result.as_slice() else {
-        anyhow::bail!("Expected one campus traffic series");
-    };
+    let series = reply
+        .data
+        .result
+        .first()
+        .context("No campus traffic series")?;
     series
         .values
         .iter()
-        .filter(|(at, _)| (start..=end).contains(at))
         .filter_map(|(at, value)| {
+            if !at.is_finite() || *at < 0.0 || *at > u64::MAX as f64 {
+                return None;
+            }
             let bps: f64 = value.parse().ok()?;
-            (bps.is_finite() && bps >= 0.0).then_some(Sample { at: *at, bps })
+            (bps.is_finite() && bps >= 0.0).then_some(Sample {
+                at: at.floor() as u64,
+                bps,
+            })
         })
         .max_by_key(|sample| sample.at)
         .context("No recent campus traffic sample")
@@ -223,99 +236,113 @@ impl Drop for InternetHandle {
     }
 }
 
-fn post(body: &[u8]) -> Result<Vec<u8>> {
-    // This is user-session public telemetry, independent of the service's bound probes.
-    let session = InternetHandle::new(unsafe {
-        WinHttpOpen(
-            w!("GDUT Net"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    })?;
-    unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) }?;
-    let server = InternetHandle::new(unsafe {
-        WinHttpConnect(
-            session.0,
-            w!("qanswer.gdut.edu.cn"),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        )
-    })?;
-    let request = InternetHandle::new(unsafe {
-        WinHttpOpenRequest(
-            server.0,
-            w!("POST"),
-            w!("/proxy/prom/query_range"),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    })?;
-    let disabled =
-        WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
-    let headers: Vec<u16> = "Content-Type: application/json\r\n"
-        .encode_utf16()
-        .collect();
-    let length = u32::try_from(body.len())?;
-    let mut status = 0_u32;
-    let mut status_len = size_of::<u32>() as u32;
-    unsafe {
-        WinHttpSetOption(
-            Some(request.0),
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&disabled.to_ne_bytes()),
-        )?;
-        WinHttpSendRequest(
-            request.0,
-            Some(&headers),
-            Some(body.as_ptr().cast()),
-            length,
-            length,
-            0,
-        )?;
-        WinHttpReceiveResponse(request.0, null_mut())?;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status as *mut u32).cast()),
-            &mut status_len,
-            null_mut(),
-        )?;
-    }
-    ensure!(
-        status == 200,
-        "Campus traffic endpoint returned HTTP {status}"
-    );
+/// Persistent WinHTTP session/connection reused across periodic queries.
+struct HttpClient {
+    server: InternetHandle,
+    _session: InternetHandle,
+}
 
-    let mut response = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut read = 0;
-        unsafe {
-            WinHttpReadData(
-                request.0,
-                chunk.as_mut_ptr().cast(),
-                chunk.len() as u32,
-                &mut read,
+impl HttpClient {
+    fn open() -> Result<Self> {
+        // User-session public telemetry, independent of the service's bound probes.
+        let session = InternetHandle::new(unsafe {
+            WinHttpOpen(
+                w!("GDUT Net"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
             )
-        }?;
-        if read == 0 {
-            return Ok(response);
+        })?;
+        unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) }?;
+        let server = InternetHandle::new(unsafe {
+            WinHttpConnect(
+                session.0,
+                w!("qanswer.gdut.edu.cn"),
+                INTERNET_DEFAULT_HTTPS_PORT,
+                0,
+            )
+        })?;
+        Ok(Self {
+            server,
+            _session: session,
+        })
+    }
+
+    fn post(&self, body: &[u8]) -> Result<Vec<u8>> {
+        let request = InternetHandle::new(unsafe {
+            WinHttpOpenRequest(
+                self.server.0,
+                w!("POST"),
+                w!("/proxy/prom/query_range"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        })?;
+        let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        let headers: Vec<u16> = "Content-Type: application/json\r\n"
+            .encode_utf16()
+            .collect();
+        let length = u32::try_from(body.len())?;
+        let mut status = 0_u32;
+        let mut status_len = size_of::<u32>() as u32;
+        unsafe {
+            WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&disabled.to_ne_bytes()),
+            )?;
+            WinHttpSendRequest(
+                request.0,
+                Some(&headers),
+                Some(body.as_ptr().cast()),
+                length,
+                length,
+                0,
+            )?;
+            WinHttpReceiveResponse(request.0, null_mut())?;
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status as *mut u32).cast()),
+                &mut status_len,
+                null_mut(),
+            )?;
         }
         ensure!(
-            response.len() + read as usize <= MAX_BODY,
-            "Campus traffic response too large"
+            status == 200,
+            "Campus traffic endpoint returned HTTP {status}"
         );
-        ensure!(
-            Instant::now() < deadline,
-            "Campus traffic response timed out"
-        );
-        response.extend_from_slice(&chunk[..read as usize]);
+
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut read = 0;
+            unsafe {
+                WinHttpReadData(
+                    request.0,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    &mut read,
+                )
+            }?;
+            if read == 0 {
+                return Ok(response);
+            }
+            ensure!(
+                response.len() + read as usize <= MAX_BODY,
+                "Campus traffic response too large"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "Campus traffic response timed out"
+            );
+            response.extend_from_slice(&chunk[..read as usize]);
+        }
     }
 }
 
@@ -332,44 +359,42 @@ mod tests {
     }
 
     #[test]
-    fn uses_latest_valid_public_sample_with_homepage_scaling() {
+    fn uses_latest_valid_public_sample_and_accepts_float_timestamps() {
         let body = matrix(json!([{"metric": {}, "values": [
-            [1796230864_u64, "56243080573.8"],
+            [1796230864.5_f64, "56243080573.8"],
             [1796230564_u64, "55432963596.46667"],
             [1796231164_u64, "NaN"]
         ]}]));
-        let sample = parse_sample(&body, 1796230264, 1796231164).unwrap();
+        let sample = parse_sample(&body).unwrap();
         assert_eq!(sample.at, 1796230864);
-        assert_eq!(sample.rate(), "52.38 Gibit/s");
+        assert_eq!(sample.rate(), "56.24 Gbps");
         assert_eq!(sample.beijing_time(), "01:01:04");
     }
 
     #[test]
-    fn rejects_missing_old_future_and_ambiguous_samples() {
-        for series in [
-            json!([]),
-            json!([{"values": [[100, "8"], [301, "16"], [200, "-1"], [300, "+Inf"]]}]),
-            json!([{"values": [[200, "16"]]}, {"values": [[200, "32"]]}]),
-        ] {
-            assert!(parse_sample(&matrix(series), 200, 300).is_err());
+    fn rejects_empty_or_invalid_samples() {
+        for series in [json!([]), json!([{"values": [[200, "-1"], [300, "+Inf"]]}])] {
+            assert!(parse_sample(&matrix(series)).is_err());
         }
         let zero = matrix(json!([{"values": [[300, "0"]]}]));
-        assert_eq!(parse_sample(&zero, 200, 300).unwrap().bps, 0.0);
+        assert_eq!(parse_sample(&zero).unwrap().bps, 0.0);
     }
 
     #[test]
-    fn failed_refresh_keeps_recent_sample_and_expires_old_sample() {
+    fn failed_refresh_keeps_recent_sample_and_tolerates_small_clock_skew() {
         let sample = Sample { at: 1000, bps: 8.0 };
         let reading = Reading::Current(sample).after_failure();
+        assert_eq!(reading.fresh_at(995), Reading::Previous(sample));
         assert_eq!(reading.fresh_at(1000), Reading::Previous(sample));
         assert_eq!(reading.fresh_at(1901), Reading::Unavailable);
+        assert_eq!(reading.fresh_at(800), Reading::Unavailable);
         assert_eq!(refresh_interval(reading, true), RETRY);
     }
 
     #[test]
-    fn background_refresh_stays_active_and_hover_shortens_interval() {
+    fn active_and_background_refresh_match_five_minute_step() {
         let reading = Reading::Current(Sample { at: 1000, bps: 8.0 });
         assert_eq!(refresh_interval(reading, false), BACKGROUND_REFRESH);
-        assert_eq!(refresh_interval(reading, true), HOVER_REFRESH);
+        assert_eq!(refresh_interval(reading, true), ACTIVE_REFRESH);
     }
 }

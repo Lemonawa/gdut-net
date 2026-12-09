@@ -262,24 +262,7 @@ mod win {
         }
 
         async fn run(mut self, mut lane_rx: mpsc::Receiver<LaneMsg>) {
-            loop {
-                // After release the WLAN can disappear and stop producing lane
-                // messages. Pending rollback must still retry while idle.
-                let msg = tokio::select! {
-                    msg = lane_rx.recv() => match msg {
-                        Some(msg) => msg,
-                        None => break,
-                    },
-                    _ = sleep(Duration::from_secs(2)), if self.egress.has_pending_cleanup() => {
-                        if let Err(e) = self.egress.retry_cleanup() {
-                            log::warn!("Wireless Egress pending cleanup failed (kept for retry): {e:#}");
-                        }
-                        continue;
-                    }
-                };
-                if let Err(e) = self.egress.retry_cleanup() {
-                    log::warn!("Wireless Egress pending cleanup failed (kept for retry): {e:#}");
-                }
+            while let Some(msg) = lane_rx.recv().await {
                 match msg {
                     LaneMsg::Effect(effect) => self.run_effect(effect, true).await,
                     LaneMsg::Shutdown(effects) => {
@@ -378,18 +361,11 @@ mod win {
                             .await;
                         return;
                     }
-                    let url = portal::build_login_url(
-                        &self.portal_url,
-                        &self.user,
-                        &self.pass,
-                        src_ip,
-                        &self.wlan_ac_ip,
-                    );
-                    // 日志只落脱敏 URL（内含明文密码）。
+                    // 日志只打基地址，避免为脱敏多构造一份含明文密码的 URL。
                     log::info!(
                         "Wireless: portal login from {} ({})",
                         src_ip,
-                        portal::redact_query(&url)
+                        portal::redact_query(&self.portal_url)
                     );
                     let attempt = async {
                         match tokio::time::timeout(

@@ -2,6 +2,7 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -96,13 +97,34 @@ impl Billing {
         }
     }
 
-    fn send(&mut self, ctx: &egui::Context, action: Action) {
-        if self.session.is_none() {
-            self.session = Session::start(ctx.clone()).ok();
+    /// 关闭隐藏的 WebView2 进程释放内存，保留已查到的账务快照。
+    pub fn release_browser(&mut self) {
+        self.session = None;
+        if matches!(self.state, State::Loading | State::Challenge(_)) {
+            self.state = if self.details.is_some() {
+                State::Ready
+            } else {
+                State::Idle
+            };
         }
+    }
+
+    fn send(&mut self, ctx: &egui::Context, action: Action) {
+        if let Some(session) = &self.session {
+            if session.send(action.clone()) {
+                self.state = State::Loading;
+                return;
+            }
+            // 工作线程已退出，丢弃旧会话后尝试重建一次。
+            self.session = None;
+        }
+        self.session = Session::start(ctx.clone()).ok();
         self.state = match &self.session {
             Some(session) if session.send(action) => State::Loading,
-            _ => State::Unavailable,
+            _ => {
+                self.session = None;
+                State::Unavailable
+            }
         };
     }
 
@@ -141,6 +163,7 @@ impl Billing {
     }
 }
 
+#[derive(Clone)]
 enum Action {
     Check,
     Submit(String),
@@ -172,14 +195,26 @@ enum LoginForm {
 }
 
 enum Page {
-    Login,
-    Form(LoginForm),
-    Details(Details),
+    Login(u64),
+    Form(u64, LoginForm),
+    Details(u64, Details),
     Traffic {
         request_id: u64,
         data: Option<Traffic>,
     },
-    Failed,
+    Failed(u64),
+}
+
+impl Page {
+    fn request_id(&self) -> u64 {
+        match self {
+            Page::Login(id)
+            | Page::Form(id, _)
+            | Page::Details(id, _)
+            | Page::Traffic { request_id: id, .. }
+            | Page::Failed(id) => *id,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -242,19 +277,32 @@ fn run(
     let window = BrowserHost::new()?;
     let browser = Browser::new(window.0)?;
     let (pages_tx, pages) = mpsc::channel();
-    browser.watch_pages(pages_tx.clone())?;
+    let active_id = Arc::new(AtomicU64::new(0));
+    browser.watch_pages(pages_tx.clone(), Arc::clone(&active_id))?;
 
     let mut request = None;
-    let mut request_id = 0;
+    let mut request_id = 0_u64;
     loop {
+        // 队列中若积压多条操作，Stop 优先，否则只执行最新一条，避免并发导航串台。
+        let mut latest_action = None;
         for action in actions.try_iter() {
+            if matches!(action, Action::Stop) {
+                return Ok(());
+            }
+            latest_action = Some(action);
+        }
+        if let Some(action) = latest_action {
             request_id += 1;
+            active_id.store(request_id, Ordering::Release);
             let mut next = Request::new(request_id);
             let failed = match action {
                 Action::Stop => return Ok(()),
-                Action::Check => unsafe { browser.view.Navigate(&HSTRING::from(DASHBOARD)) }
-                    .is_err()
-                    .then_some(Update::Failed),
+                Action::Check => {
+                    let _ = unsafe { browser.view.Stop() };
+                    unsafe { browser.view.Navigate(&HSTRING::from(DASHBOARD)) }
+                        .is_err()
+                        .then_some(Update::Failed)
+                }
                 Action::Submit(code) => next.submit(&browser, &code, pages_tx.clone()),
             };
             request = finish_or_wait(next, failed, publish);
@@ -263,22 +311,31 @@ fn run(
             let Some(mut active) = request.take() else {
                 continue;
             };
+            if page.request_id() != active.id {
+                request = Some(active);
+                continue;
+            }
             let result = match page {
-                Page::Login => browser
-                    .probe_form(pages_tx.clone())
+                Page::Login(id) => browser
+                    .probe_form(id, pages_tx.clone())
                     .is_err()
                     .then_some(Update::Failed),
-                Page::Form(LoginForm::Automatic) if active.submitted => Some(Update::Rejected),
-                Page::Form(LoginForm::Automatic) => active.submit(&browser, "", pages_tx.clone()),
-                Page::Form(LoginForm::Pending) => {
+                Page::Form(_, LoginForm::Automatic) if active.submitted => Some(Update::Rejected),
+                Page::Form(_, LoginForm::Automatic) => {
+                    active.submit(&browser, "", pages_tx.clone())
+                }
+                Page::Form(_, LoginForm::Pending) => {
                     active.probe_at = Some(Instant::now() + FORM_PROBE_INTERVAL);
                     None
                 }
-                Page::Form(LoginForm::Challenge {
-                    width,
-                    height,
-                    rgba,
-                }) => Some(
+                Page::Form(
+                    _,
+                    LoginForm::Challenge {
+                        width,
+                        height,
+                        rgba,
+                    },
+                ) => Some(
                     captcha_image(width, height, &rgba).map_or(Update::Failed, |image| {
                         Update::Challenge {
                             image,
@@ -286,7 +343,7 @@ fn run(
                         }
                     }),
                 ),
-                Page::Details(details) => {
+                Page::Details(_, details) => {
                     active.details = Some(details);
                     active.deadline = Instant::now() + TRAFFIC_TIMEOUT;
                     active.probe_at = None;
@@ -296,11 +353,8 @@ fn run(
                         None
                     }
                 }
-                Page::Traffic { request_id, data } if active.id == request_id => {
-                    Some(active.finish(data))
-                }
-                Page::Traffic { .. } => None,
-                Page::Failed => Some(active.finish(None)),
+                Page::Traffic { data, .. } => Some(active.finish(data)),
+                Page::Failed(_) => Some(active.finish(None)),
             };
             request = finish_or_wait(active, result, publish);
         }
@@ -314,7 +368,7 @@ fn run(
             } else if active.probe_at.is_some_and(|probe| probe <= now) {
                 active.probe_at = None;
                 browser
-                    .probe_form(pages_tx.clone())
+                    .probe_form(active.id, pages_tx.clone())
                     .is_err()
                     .then_some(Update::Failed)
             } else {
@@ -381,6 +435,7 @@ impl Request {
         }
         browser
             .submit(
+                self.id,
                 &Credentials {
                     student_id: &account.student_id,
                     password: &password,
@@ -423,12 +478,9 @@ fn captcha_image(width: usize, height: usize, rgba: &str) -> Option<egui::ColorI
 }
 
 fn portal_path(url: &str) -> Option<&str> {
-    let path = url.strip_prefix(ORIGIN)?.split(['?', '#', ';']).next()?;
-    match path {
-        "/" | "/dashboard" | "/dashboard/" | "/login" => Some(path),
-        path if path.starts_with("/login/") => Some(path),
-        _ => None,
-    }
+    let rest = url.strip_prefix(ORIGIN)?;
+    let path = rest.split(['?', '#', ';']).next()?;
+    (path.is_empty() || path.starts_with('/')).then_some(path)
 }
 
 struct Browser {
@@ -459,8 +511,11 @@ impl Browser {
                 Ok(())
             }),
         )?;
-        let environment: ICoreWebView2Environment10 =
-            rx.recv()?.context("Missing WebView2 environment")?.cast()?;
+        let environment: ICoreWebView2Environment10 = rx
+            .recv_timeout(QUERY_TIMEOUT)
+            .context("Timed out waiting for WebView2 environment")?
+            .context("Missing WebView2 environment")?
+            .cast()?;
         let options = unsafe { environment.CreateCoreWebView2ControllerOptions() }?;
         unsafe { options.SetIsInPrivateModeEnabled(true) }?;
 
@@ -476,7 +531,10 @@ impl Browser {
                 Ok(())
             }),
         )?;
-        let controller = rx.recv()?.context("Missing WebView2 controller")?;
+        let controller = rx
+            .recv_timeout(QUERY_TIMEOUT)
+            .context("Timed out waiting for WebView2 controller")?
+            .context("Missing WebView2 controller")?;
         let view = unsafe { controller.CoreWebView2() }?;
         let browser = Self { controller, view };
         unsafe {
@@ -496,7 +554,7 @@ impl Browser {
         Ok(browser)
     }
 
-    fn watch_pages(&self, pages: mpsc::Sender<Page>) -> Result<()> {
+    fn watch_pages(&self, pages: mpsc::Sender<Page>, active_id: Arc<AtomicU64>) -> Result<()> {
         let mut token = 0;
         unsafe {
             self.view.add_NavigationStarting(
@@ -522,17 +580,18 @@ impl Browser {
             self.view.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |view, args| {
                     if let (Some(view), Some(args)) = (view, args) {
+                        let request_id = active_id.load(Ordering::Acquire);
                         let mut success = BOOL::default();
                         args.IsSuccess(&mut success)?;
                         if success.as_bool() {
-                            if inspect_page(&view, &pages).is_err() {
-                                let _ = pages.send(Page::Failed);
+                            if inspect_page(&view, request_id, &pages).is_err() {
+                                let _ = pages.send(Page::Failed(request_id));
                             }
                         } else {
                             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             args.WebErrorStatus(&mut status)?;
                             if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                                let _ = pages.send(Page::Failed);
+                                let _ = pages.send(Page::Failed(request_id));
                             }
                         }
                     }
@@ -544,24 +603,35 @@ impl Browser {
         Ok(())
     }
 
-    fn probe_form(&self, pages: mpsc::Sender<Page>) -> windows_webview::core::Result<()> {
+    fn probe_form(
+        &self,
+        request_id: u64,
+        pages: mpsc::Sender<Page>,
+    ) -> windows_webview::core::Result<()> {
         let js = concat!(include_str!("billing_login.js"), "(null)");
         execute_script(&self.view, js, move |response| {
             let page = response
                 .and_then(|text| serde_json::from_str(text).ok())
-                .map_or(Page::Failed, Page::Form);
+                .map_or(Page::Failed(request_id), |form| {
+                    Page::Form(request_id, form)
+                });
             let _ = pages.send(page);
         })
     }
 
-    fn submit(&self, credentials: &Credentials<'_>, pages: mpsc::Sender<Page>) -> Result<()> {
+    fn submit(
+        &self,
+        request_id: u64,
+        credentials: &Credentials<'_>,
+        pages: mpsc::Sender<Page>,
+    ) -> Result<()> {
         // JSON 序列化处理引号和转义；脚本校验官方 HTTPS 表单后才写入并正常提交。
         // 参数只留在本次调用里，不进入 URL、日志、缓存或浏览器配置。
         let args = serde_json::to_string(credentials)?;
         let script = format!("{}({args})", include_str!("billing_login.js"));
         execute_script(&self.view, &script, move |response| {
             if response != Some("true") {
-                let _ = pages.send(Page::Failed);
+                let _ = pages.send(Page::Failed(request_id));
             }
         })?;
         Ok(())
@@ -596,6 +666,7 @@ impl Browser {
 
 fn inspect_page(
     view: &ICoreWebView2,
+    request_id: u64,
     pages: &mpsc::Sender<Page>,
 ) -> windows_webview::core::Result<()> {
     let mut uri = PWSTR::null();
@@ -611,15 +682,15 @@ fn inspect_page(
                             || data.expires.is_some()
                             || data.months.is_some() =>
                     {
-                        Page::Details(data)
+                        Page::Details(request_id, data)
                     }
-                    _ => Page::Failed,
+                    _ => Page::Failed(request_id),
                 };
                 let _ = pages.send(update);
             })?;
         }
         Some(path) if path.starts_with("/login") => {
-            let _ = pages.send(Page::Login);
+            let _ = pages.send(Page::Login(request_id));
         }
         _ => {}
     }
@@ -707,7 +778,6 @@ mod tests {
             "http://selfmanager.gdut.edu.cn/dashboard",
             "https://selfmanager.gdut.edu.cn.example.com/dashboard",
             "https://selfmanager.gdut.edu.cn@other.example/dashboard",
-            "https://selfmanager.gdut.edu.cn/service",
         ] {
             assert_eq!(portal_path(unrelated), None);
         }

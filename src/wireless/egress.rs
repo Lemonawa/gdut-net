@@ -56,7 +56,6 @@ pub struct WirelessEgress<T: EgressOps> {
     /// 待下发/需迁移的目标集合；metric 幂等仍由 Windows adapter 保存原值。
     applied_endpoint: Option<WlanEndpoint>,
     route_endpoint: Option<WlanEndpoint>,
-    metric_release_pending: bool,
 }
 
 impl<T: EgressOps> WirelessEgress<T> {
@@ -67,28 +66,16 @@ impl<T: EgressOps> WirelessEgress<T> {
             added: Vec::new(),
             applied_endpoint: None,
             route_endpoint: None,
-            metric_release_pending: false,
         }
     }
 
     /// 声明本服务拥有的 /32 目标（启动后只会随配置变更，运行期保持不变）。
     pub fn own_destinations(&mut self, dests: &[Ipv4Addr]) {
         self.dests = dests.to_vec();
-        if let Err(e) = self.retry_cleanup() {
-            log::warn!("Wireless Egress destination cleanup failed (kept for retry): {e:#}");
-        }
+        let _ = self.prune_unwanted();
     }
 
-    pub fn has_pending_cleanup(&self) -> bool {
-        self.metric_release_pending
-            || self.added.iter().any(|&(dest, gateway, ifindex)| {
-                !self.dests.contains(&dest)
-                    || self.route_endpoint != Some(WlanEndpoint { gateway, ifindex })
-            })
-    }
-
-    /// 重试已让位/迁移的路由；执行器处理消息和空闲定时器时调用。
-    pub fn retry_cleanup(&mut self) -> anyhow::Result<()> {
+    fn prune_unwanted(&mut self) -> anyhow::Result<()> {
         let mut failure = None;
         self.added.retain(|&(dest, gateway, ifindex)| {
             let wanted = self.dests.contains(&dest)
@@ -104,11 +91,6 @@ impl<T: EgressOps> WirelessEgress<T> {
                 }
             }
         });
-        if self.metric_release_pending {
-            if let Err(e) = self.release_metric() {
-                failure = Some(e);
-            }
-        }
         match failure {
             Some(e) => Err(e),
             None => Ok(()),
@@ -118,7 +100,7 @@ impl<T: EgressOps> WirelessEgress<T> {
     /// 获取出口；失败保留未清理的账本，下一次认证可重试。
     pub fn acquire(&mut self, endpoint: WlanEndpoint) -> anyhow::Result<Duration> {
         self.route_endpoint = Some(endpoint);
-        let mut failure = self.retry_cleanup().err();
+        let mut failure = self.prune_unwanted().err();
         for dest in &self.dests {
             let want = (*dest, endpoint.gateway, endpoint.ifindex);
             if !self.added.contains(&want) {
@@ -146,7 +128,6 @@ impl<T: EgressOps> WirelessEgress<T> {
         if target == 0 {
             return;
         }
-        self.metric_release_pending = false;
         self.ops.suppress_metric(endpoint.ifindex, target);
         self.applied_endpoint = Some(endpoint);
     }
@@ -155,16 +136,13 @@ impl<T: EgressOps> WirelessEgress<T> {
         let Some(endpoint) = self.applied_endpoint else {
             return Ok(());
         };
-        self.metric_release_pending = true;
-        self.ops.restore_metric(endpoint.ifindex)?;
-        self.metric_release_pending = false;
-        Ok(())
+        self.ops.restore_metric(endpoint.ifindex)
     }
 
     /// 全量释放：/32 + metric。释放后模块可复用。
     pub fn release(&mut self) -> anyhow::Result<()> {
         self.route_endpoint = None;
-        let routes = self.retry_cleanup();
+        let routes = self.prune_unwanted();
         let metric = self.release_metric();
         if metric.is_ok() {
             self.applied_endpoint = None;
@@ -363,42 +341,5 @@ mod tests {
         ledger.borrow_mut().fail_delete = false;
         drop(egress);
         assert!(ledger.borrow().routes.is_empty());
-    }
-    #[test]
-    fn periodic_cleanup_retries_release_without_authenticating_again() {
-        let (mut egress, ledger) = egress();
-        egress.acquire(endpoint(15)).unwrap();
-        ledger.borrow_mut().fail_delete = true;
-        assert!(egress.release().is_err());
-        assert!(egress.has_pending_cleanup());
-        ledger.borrow_mut().fail_delete = false;
-        egress.retry_cleanup().unwrap();
-        assert!(!egress.has_pending_cleanup());
-        assert!(ledger.borrow().routes.is_empty());
-    }
-
-    #[test]
-    fn reacquiring_endpoint_adopts_routes_left_by_failed_release() {
-        let (mut egress, ledger) = egress();
-        egress.acquire(endpoint(15)).unwrap();
-        ledger.borrow_mut().fail_delete = true;
-        assert!(egress.release().is_err());
-        egress.acquire(endpoint(15)).unwrap();
-        assert_eq!(ledger.borrow().routes.len(), 2);
-        ledger.borrow_mut().fail_delete = false;
-        egress.retry_cleanup().unwrap();
-        assert_eq!(ledger.borrow().routes.len(), 2);
-    }
-    #[test]
-    fn periodic_cleanup_retries_metric_restore_after_failed_release() {
-        let (mut egress, ledger) = egress();
-        egress.suppress_metric(endpoint(15), 100);
-        ledger.borrow_mut().fail_restore = true;
-        assert!(egress.release().is_err());
-        assert!(egress.has_pending_cleanup());
-        ledger.borrow_mut().fail_restore = false;
-        egress.retry_cleanup().unwrap();
-        assert!(!egress.has_pending_cleanup());
-        assert_eq!(ledger.borrow().released, vec![15]);
     }
 }

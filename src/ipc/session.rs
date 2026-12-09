@@ -95,7 +95,10 @@ mod win {
 
         async fn set_mode_confirmed(&mut self, mode: NetMode) -> Result<StateSnapshot> {
             tokio::time::timeout(Duration::from_secs(10), async {
-                self.next_snapshot().await?;
+                let initial = self.next_snapshot().await?;
+                if initial.mode == mode {
+                    return Ok(initial);
+                }
                 self.send(Command::SetMode { mode }).await?;
                 loop {
                     let snapshot = self.next_snapshot().await?;
@@ -106,30 +109,6 @@ mod win {
             })
             .await
             .context("Service did not confirm mode switch within 10 seconds")?
-        }
-
-        /// 发送命令并读回确认快照：读帧直到谓词为真或读满 `max_frames` 帧。
-        /// 谓词命中返回该帧；预算读满仍不命中返回最后一帧，由调用方判定
-        /// 确认失败（传输错误原样上抛）。
-        pub async fn send_and_confirm<F>(
-            &mut self,
-            cmd: Command,
-            confirm: F,
-            max_frames: usize,
-        ) -> Result<StateSnapshot>
-        where
-            F: Fn(&StateSnapshot) -> bool,
-        {
-            self.send(cmd).await?;
-            let mut last = None;
-            for _ in 0..max_frames {
-                let s = self.next_snapshot().await?;
-                if confirm(&s) {
-                    return Ok(s);
-                }
-                last = Some(s);
-            }
-            last.ok_or_else(|| anyhow::anyhow!("No frames read while awaiting confirmation"))
         }
     }
 
@@ -154,19 +133,6 @@ mod win {
 
         pub fn send(&mut self, cmd: Command) -> Result<()> {
             self.rt.block_on(self.inner.send(cmd))
-        }
-
-        pub fn send_and_confirm<F>(
-            &mut self,
-            cmd: Command,
-            confirm: F,
-            max_frames: usize,
-        ) -> Result<StateSnapshot>
-        where
-            F: Fn(&StateSnapshot) -> bool,
-        {
-            self.rt
-                .block_on(self.inner.send_and_confirm(cmd, confirm, max_frames))
         }
     }
 
