@@ -1,7 +1,7 @@
 # tun-watch.ps1 - TUN blackout flight recorder (read-only, logs to tun-watch.log).
 # Usage: open Verge + TUN, run this in PowerShell, wait until net dies,
 # close Verge, paste the TAIL of tun-watch.log.
-$log = "$PSScriptRoot\tun-watch.log"
+$log = "$env:LOCALAPPDATA\tun-watch.log"
 "=== tun-watch started $(Get-Date -Format 'HH:mm:ss') ===" | Out-File $log
 for ($i = 0; $i -lt 40; $i++) {
   $t = Get-Date -Format 'HH:mm:ss'

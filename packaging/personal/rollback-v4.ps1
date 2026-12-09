@@ -6,6 +6,9 @@ $log = 'C:\ProgramData\gdut-net\logs\rollback-v4.log'
 function Log($m) { "$(Get-Date -Format 'MM-dd HH:mm:ss') $m" | Out-File $log -Append }
 "=== rollback to old gdut-net $(Get-Date) ===" | Out-File $log
 
+$backup = Join-Path $PSScriptRoot 'gdut-net-bak.exe'
+if (-not (Test-Path $backup -PathType Leaf)) { throw "Missing $backup" }
+
 Log "Stopping gdut-net + killing Dr.COM (release PPP port)"
 Stop-Service gdut-net -Force -ErrorAction SilentlyContinue
 Stop-Process -Name gdut-net -Force -ErrorAction SilentlyContinue
@@ -16,7 +19,7 @@ rasdial 'gdut' /d 2>$null
 Start-Sleep -Seconds 2
 
 Log "Restoring gdut-net-bak.exe -> gdut-net.exe"
-Copy-Item (Join-Path $dir 'gdut-net-bak.exe') (Join-Path $dir 'gdut-net.exe') -Force
+Copy-Item $backup (Join-Path $dir 'gdut-net.exe') -Force -ErrorAction Stop
 
 Log "Starting service"
 sc.exe start gdut-net | Out-Null
