@@ -1,7 +1,7 @@
 //! 系统Toast 通知（tauri-winrt-notification）。
 //!
-//! 服务侧钩子调用 [`toast`]；节流（同一原因 30 分钟内不重复）由调用方
-//! （`supervisor` 的通知账本）负责，本模块保持无状态。
+//! 托盘调用 [`toast`] 并向服务回报结果。服务的 `supervisor` 在成功回执后
+//! 对同一原因节流 30 分钟，本模块保持无状态。
 //!
 //! 仅 Windows 编译，以 `cargo check --target x86_64-pc-windows-msvc` 验证。
 

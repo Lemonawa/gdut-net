@@ -103,8 +103,15 @@ pub fn format_uptime(secs: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
-    State { state: StateSnapshot },
-    Notify { title: String, body: String },
+    State {
+        state: StateSnapshot,
+    },
+    Notify {
+        #[serde(default)]
+        id: u64,
+        title: String,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +125,8 @@ pub enum Command {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
     Cmd { c: Command },
+    SubscribeNotifications,
+    NotifyAck { id: u64, delivered: bool },
 }
 
 pub fn encode_frame<T: Serialize>(msg: &T) -> Vec<u8> {

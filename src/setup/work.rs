@@ -6,8 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::service::{
-    self, capture_prev_service, install_with_rollback, rollback_install, Credential,
-    InstallRequest as ServiceInstallRequest,
+    self, capture_prev_service, Credential, InstallRequest as ServiceInstallRequest,
 };
 use crate::setup::{config_path, install_dir};
 
@@ -122,21 +121,35 @@ fn step_finished(tx: &Sender<Ev>, key: &'static str, label: &str, outcome: StepO
     );
 }
 
-/// 从 exe 尾读 payload；未打包时回退到 exe 旁 payload/ 目录（开发态）。
-pub(crate) fn load_payload() -> Result<Vec<crate::payload::Entry>> {
+/// 打包版与开发目录使用同一套清单校验。复制安装器时复用已校验的源文件。
+fn stage_payload(
+    files: &mut crate::install_files::InstallFiles,
+    dir: &std::path::Path,
+) -> Result<()> {
     let exe = std::env::current_exe()?;
     let bytes = std::fs::read(&exe)?;
-    match crate::payload::unpack(&bytes)? {
-        Some(entries) => Ok(entries),
+    let entries = match crate::payload::unpack(&bytes)? {
+        Some(entries) => entries,
         None => {
-            let dir = exe
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("payload");
-            crate::packaging::collect_dir(&dir)
-                .with_context(|| format!("Not packed and no dev payload dir at {}", dir.display()))
+            let source = exe.parent().context("No setup directory")?.join("payload");
+            crate::packaging::collect_dir(&source).with_context(|| {
+                format!("Not packed and no dev payload dir at {}", source.display())
+            })?
         }
+    };
+    crate::packaging::validate_install_payload(&entries)?;
+    for entry in entries {
+        files
+            .stage(&dir.join(&entry.name), &entry.data)
+            .with_context(|| format!("Failed to stage {}", entry.name))?;
     }
+    let dest = crate::paths::setup_exe();
+    if !matches!((exe.canonicalize(), dest.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+        files
+            .stage(&dest, &bytes)
+            .context("Failed to stage setup executable")?;
+    }
+    Ok(())
 }
 
 /// 杀掉旧托盘进程（镜像名 gdut-net.exe，不会命中 setup 自身）。
@@ -148,8 +161,7 @@ pub(crate) fn kill_tray() {
         .status();
 }
 
-/// 安装/修复：停旧服务 → 解包 → install_core → shell 集成 → 起服务。
-/// 任一步在发生变更后失败：恢复旧服务注册（或删除新建服务）。
+/// 安装/修复：预检和暂存 → 停旧服务 → 替换文件 → 注册 → 确认启动。
 pub fn spawn_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
     std::thread::Builder::new()
         .name("gdut-net-setup-install".into())
@@ -158,9 +170,25 @@ pub fn spawn_install(tx: Sender<Ev>, student_id: String, password: Option<String
 }
 
 fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
-    // 先校验载荷，坏包绝不停掉旧服务。
-    let entries = match load_payload() {
-        Ok(entries) => entries,
+    let dir = install_dir();
+    let prev = capture_prev_service();
+    let request = ServiceInstallRequest {
+        cfg_path: config_path(),
+        student_id: Some(student_id),
+        credential: password.map_or(Credential::KeepExisting, Credential::Plain),
+        service_exe: crate::paths::install_exe(),
+        tray_exe: crate::paths::install_exe(),
+    };
+    let preflight = service::prepare_install(request, &prev).and_then(|mut prepared| {
+        stage_payload(&mut prepared.files, &dir)?;
+        step(&tx, STEP_STOP_SERVICE, "停止旧服务");
+        service::stop_service(Duration::from_secs(16))?;
+        kill_tray();
+        step_done(&tx, STEP_STOP_SERVICE, "停止旧服务");
+        Ok(prepared)
+    });
+    let mut prepared = match preflight {
+        Ok(prepared) => prepared,
         Err(error) => {
             emit(
                 &tx,
@@ -172,67 +200,41 @@ fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
             return;
         }
     };
-    let prev = capture_prev_service();
-    let mut mutated = false;
-    let mut core_rollback = None;
 
     let result: Result<()> = (|| {
-        step(&tx, STEP_STOP_SERVICE, "停止旧服务");
-        service::stop_service(Duration::from_secs(16))?;
-        mutated = true;
-        kill_tray();
-        step_done(&tx, STEP_STOP_SERVICE, "停止旧服务");
+        step(&tx, STEP_UNPACK, "安装文件");
+        prepared.files.publish()?;
+        step_done(&tx, STEP_UNPACK, "安装文件");
 
-        step(&tx, STEP_UNPACK, "解包文件");
-        let dir = install_dir();
-        unpack_files(&dir, &entries)
-            .with_context(|| format!("Failed to unpack into {}", dir.display()))?;
-        copy_setup_into_install_dir()?;
-        step_done(&tx, STEP_UNPACK, "解包文件");
-
-        step(&tx, STEP_INSTALL_CORE, "写入配置并注册服务");
-        let credential = match password {
-            Some(p) => Credential::Plain(p),
-            None => Credential::KeepExisting,
-        };
-        if let Err(f) = install_with_rollback(
-            ServiceInstallRequest {
-                cfg_path: config_path(),
-                student_id: Some(student_id),
-                credential,
-                service_exe: crate::paths::install_exe(),
-                tray_exe: crate::paths::install_exe(),
-            },
-            &prev,
-        ) {
-            core_rollback = Some(f.rollback);
-            return Err(f.error);
-        }
-        step_done(&tx, STEP_INSTALL_CORE, "写入配置并注册服务");
+        step(&tx, STEP_INSTALL_CORE, "注册拨号和服务");
+        prepared.register()?;
+        step_done(&tx, STEP_INSTALL_CORE, "注册拨号和服务");
 
         step(&tx, STEP_SHELL_INTEGRATION, "创建开始菜单快捷方式");
         crate::shell::install_shell_integration(&dir, env!("CARGO_PKG_VERSION"))?;
         step_done(&tx, STEP_SHELL_INTEGRATION, "创建开始菜单快捷方式");
 
         step(&tx, STEP_START_SERVICE, "启动服务");
-        service::start_service()?;
+        if let Err(error) = service::start_service() {
+            // StartService may have succeeded before a status query or startup timed out.
+            if let Err(stop) = service::stop_service(Duration::from_secs(16)) {
+                return Err(error.context(format!("Failed to stop new service: {stop:#}")));
+            }
+            return Err(error);
+        }
         step_done(&tx, STEP_START_SERVICE, "启动服务");
         Ok(())
     })();
 
-    let rollback = match result {
-        Ok(()) => RollbackOutcome::NotNeeded,
-        Err(ref error) if !mutated => {
-            log::error!("Install failed before modifying system: {error:#}");
+    let rollback = match &result {
+        Ok(()) => {
+            prepared.files.commit();
             RollbackOutcome::NotNeeded
         }
-        Err(ref error) => match core_rollback {
-            Some(rollback) => rollback,
-            None => {
-                log::error!("Install failed (rolling back): {error:#}");
-                rollback_install(&prev)
-            }
-        },
+        Err(error) => {
+            log::error!("Install failed (rolling back): {error:#}");
+            prepared.rollback(&prev)
+        }
     };
     emit(
         &tx,
@@ -241,33 +243,6 @@ fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
             rollback,
         },
     );
-}
-
-fn unpack_files(dir: &std::path::Path, entries: &[crate::payload::Entry]) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
-    for entry in entries {
-        let dest = dir.join(&entry.name);
-        std::fs::write(&dest, &entry.data)
-            .with_context(|| format!("Failed to write {}", dest.display()))?;
-    }
-    Ok(())
-}
-
-fn copy_setup_into_install_dir() -> Result<()> {
-    let self_exe = std::env::current_exe()?;
-    let setup_dest = crate::paths::setup_exe();
-    let same_file = match (
-        std::fs::canonicalize(&self_exe),
-        std::fs::canonicalize(&setup_dest),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    if !same_file {
-        std::fs::copy(&self_exe, &setup_dest)
-            .context("Failed to copy setup exe into install dir")?;
-    }
-    Ok(())
 }
 
 pub fn spawn_uninstall(tx: Sender<Ev>, purge: bool, remove_dir: bool) {

@@ -4,8 +4,8 @@
 //! `\n`，`FrameDecoder` 切帧；喂给 serde_json 时对尾随空白宽容，直接解析）。
 //!
 //! 每个连接一个 task：连接即推当前快照，之后 snapshot 变更即推
-//! （`watch::changed`）；读侧收 `ClientMsg::Cmd` 转发 `cmd_tx` 给 runtime
-//! 主循环。server 生命周期随 `stop` 退出。
+//! （`watch::changed`）。命令转交 runtime，通知只发送给订阅的托盘连接，
+//! 回执在各连接内与通知配对。server 生命周期随 `stop` 退出。
 //!
 //! 仅 Windows 编译，以 `cargo check --target x86_64-pc-windows-msvc` 验证。
 
@@ -20,6 +20,7 @@ mod win {
     use windows::core::PCWSTR;
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
 
+    use crate::ipc::notifications::{Notice, Pending};
     use crate::ipc::protocol::{
         encode_frame, ClientMsg, Command, FrameDecoder, ServerMsg, StateSnapshot,
     };
@@ -32,7 +33,7 @@ mod win {
     async fn serve_client(
         mut pipe: NamedPipeServer,
         mut snapshot_rx: watch::Receiver<StateSnapshot>,
-        mut notify_rx: broadcast::Receiver<(String, String)>,
+        notify_tx: broadcast::Sender<Notice>,
         cmd_tx: mpsc::Sender<Command>,
     ) {
         // 连接即推当前快照，并标记已读，避免紧接着的 changed() 立即重复发送同一帧。
@@ -45,6 +46,8 @@ mod win {
         }
 
         let mut decoder = FrameDecoder::default();
+        let mut notify_rx: Option<broadcast::Receiver<Notice>> = None;
+        let mut pending = Pending::default();
         let mut buf = [0u8; 4096];
         loop {
             tokio::select! {
@@ -58,10 +61,11 @@ mod win {
                         break;
                     }
                 }
-                notice = notify_rx.recv() => {
+                notice = async { notify_rx.as_mut().unwrap().recv().await }, if notify_rx.is_some() => {
                     match notice {
-                        Ok((title, body)) => {
-                            let frame = encode_frame(&ServerMsg::Notify { title, body });
+                        Ok(notice) => {
+                            let Some(message) = pending.message(notice) else { continue };
+                            let frame = encode_frame(&message);
                             if pipe.write_all(&frame).await.is_err() {
                                 break;
                             }
@@ -71,7 +75,7 @@ mod win {
                     }
                 }
                 read = pipe.read(&mut buf) => {
-                    // 客户端只在发命令时写数据；0 字节 = 对端断开。
+                    // 0 字节 = 对端断开。
                     match read {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
@@ -86,6 +90,12 @@ mod win {
                                 match serde_json::from_slice::<ClientMsg>(&frame) {
                                     Ok(ClientMsg::Cmd { c }) => {
                                         let _ = cmd_tx.send(c).await;
+                                    }
+                                    Ok(ClientMsg::SubscribeNotifications) => {
+                                        notify_rx.get_or_insert_with(|| notify_tx.subscribe());
+                                    }
+                                    Ok(ClientMsg::NotifyAck { id, delivered }) => {
+                                        pending.acknowledge(id, delivered);
                                     }
                                     Err(e) => {
                                         log::debug!("Ignoring invalid client message: {e}");
@@ -162,9 +172,9 @@ mod win {
 
     /// IPC server 主体：循环 accept 多客户端，每连接独立 task。
     /// `stop` 取消后退出（进行中的连接随 snapshot_rx 关闭自然终止）。
-    pub fn spawn_server(
+    pub(crate) fn spawn_server(
         snapshot_rx: watch::Receiver<StateSnapshot>,
-        notify_tx: broadcast::Sender<(String, String)>,
+        notify_tx: broadcast::Sender<Notice>,
         cmd_tx: mpsc::Sender<Command>,
         stop: CancellationToken,
     ) {
@@ -185,8 +195,12 @@ mod win {
                     }
                 };
                 let snapshot_rx = snapshot_rx.clone();
-                let notify_rx = notify_tx.subscribe();
-                tokio::spawn(serve_client(pipe, snapshot_rx, notify_rx, cmd_tx.clone()));
+                tokio::spawn(serve_client(
+                    pipe,
+                    snapshot_rx,
+                    notify_tx.clone(),
+                    cmd_tx.clone(),
+                ));
             }
             log::info!("IPC server exiting");
         });
@@ -194,4 +208,6 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{spawn_server, PIPE_NAME};
+pub(crate) use win::spawn_server;
+#[cfg(windows)]
+pub use win::PIPE_NAME;

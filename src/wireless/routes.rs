@@ -114,11 +114,10 @@ impl RouteGuard {
         if target == 0 || self.applied_ifindex == Some(ifindex) {
             return;
         }
-        // 接口号变化时先尝试还原旧接口，再读取并保存新接口的原值。
+        // WirelessEgress owns the switch and retries a failed restore before reapplying.
         if self.saved_metric.is_some_and(|(old, _, _)| old != ifindex) {
-            if let Err(e) = self.restore() {
-                log::warn!("RouteGuard: failed to restore previous metric before switch: {e:#}");
-            }
+            log::warn!("Refusing to overwrite an unrestored WLAN metric");
+            return;
         }
         let row = match read_interface_row(ifindex) {
             Ok(row) => row,

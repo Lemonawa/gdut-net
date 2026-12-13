@@ -78,3 +78,23 @@ fn sample_round_trips_with_wireless() {
     assert!(cfg.validate().is_ok());
     assert_eq!(cfg.wireless.wlan_ac_ip, "172.16.254.2");
 }
+
+#[test]
+fn portal_credentials_are_never_in_config_errors() {
+    let mut cfg: Config = toml::from_str(&Config::sample()).unwrap();
+    let path = tempfile::NamedTempFile::new().unwrap();
+    for suffix in ["?user_password=SYNTHETIC", "?user_password=SYNTHETIC/login"] {
+        cfg.wireless.portal_url = format!("http://10.0.3.2/login{suffix}");
+        cfg.save(path.path()).unwrap();
+        let err = Config::load(path.path()).unwrap_err();
+        assert!(err.to_string().contains("wireless.portal_url"));
+        assert!(!format!("{err:#}").contains("SYNTHETIC"));
+    }
+    std::fs::write(
+        path.path(),
+        "portal_url = 'http://10.0.3.2/login?user_password=SYNTHETIC",
+    )
+    .unwrap();
+    let err = Config::load(path.path()).unwrap_err();
+    assert!(!format!("{err:#}").contains("SYNTHETIC"));
+}

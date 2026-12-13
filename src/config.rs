@@ -164,8 +164,19 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-        let cfg: Config = toml::from_str(&raw)
-            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        // TOML's Display includes the offending line, which can contain credentials.
+        let cfg: Config = toml::from_str(&raw).map_err(|e: toml::de::Error| {
+            let offset = e.span().map_or(0, |s| s.start.min(raw.len()));
+            let line = raw.as_bytes()[..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            anyhow::anyhow!(
+                "Failed to parse config file: {} (line {line})",
+                path.display()
+            )
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -210,18 +221,17 @@ impl Config {
         }
         if crate::probe::parse_http_probe_target(&self.dial.http_probe_url).is_none() {
             anyhow::bail!(
-                "dial.http_probe_url must be http:// + IPv4 literal (with optional port), got {:?}",
-                self.dial.http_probe_url
+                "dial.http_probe_url must be http:// + IPv4 literal (with optional port)"
             );
         }
         let w = &self.wireless;
         if w.enabled {
             if crate::probe::parse_http_probe_target(&w.portal_url).is_none()
+                || w.portal_url.contains(['?', '#'])
                 || !w.portal_url.ends_with("/login")
             {
                 anyhow::bail!(
-                    "wireless.portal_url must be http:// + IPv4 literal ending in /login, got {:?}",
-                    w.portal_url
+                    "wireless.portal_url must be http:// + IPv4 literal ending in /login without a query or fragment"
                 );
             }
             if w.probe_host.parse::<std::net::Ipv4Addr>().is_err() {

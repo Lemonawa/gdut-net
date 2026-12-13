@@ -35,6 +35,7 @@ pub struct WirelessEgress<T: EgressOps> {
     added: Vec<(Ipv4Addr, Ipv4Addr, u32)>,
     route_endpoint: Option<WlanEndpoint>,
     metric_ifindex: Option<u32>,
+    restore_pending: bool,
 }
 
 impl<T: EgressOps> WirelessEgress<T> {
@@ -45,6 +46,7 @@ impl<T: EgressOps> WirelessEgress<T> {
             added: Vec::new(),
             route_endpoint: None,
             metric_ifindex: None,
+            restore_pending: false,
         }
     }
 
@@ -102,6 +104,15 @@ impl<T: EgressOps> WirelessEgress<T> {
         if target == 0 {
             return;
         }
+        // The adapter can hold only one original metric. Keep the old index
+        // until it is restored, even if the next sample names another WLAN.
+        if self.metric_ifindex.is_some_and(|old| old != ifindex) {
+            if let Err(e) = self.release_metric() {
+                log::warn!("Cannot switch WLAN metric until the previous one is restored: {e:#}");
+                return;
+            }
+        }
+        self.restore_pending = false;
         self.ops.suppress_metric(ifindex, target);
         self.metric_ifindex = Some(ifindex);
     }
@@ -110,9 +121,27 @@ impl<T: EgressOps> WirelessEgress<T> {
         let Some(ifindex) = self.metric_ifindex else {
             return Ok(());
         };
+        self.restore_pending = true;
         self.ops.restore_metric(ifindex)?;
         self.metric_ifindex = None;
+        self.restore_pending = false;
         Ok(())
+    }
+
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.restore_pending
+            || self.added.iter().any(|&(dest, gateway, ifindex)| {
+                !self.dests.contains(&dest)
+                    || self.route_endpoint != Some(WlanEndpoint { gateway, ifindex })
+            })
+    }
+
+    pub fn retry_cleanup(&mut self) -> anyhow::Result<()> {
+        let routes = self.prune_unwanted();
+        if self.restore_pending {
+            return routes.and(self.release_metric());
+        }
+        routes
     }
 
     /// 全量释放：/32 + metric。释放后模块可复用。
@@ -319,5 +348,58 @@ mod tests {
         ledger.borrow_mut().fail_delete = false;
         drop(egress);
         assert!(ledger.borrow().routes.is_empty());
+    }
+
+    #[test]
+    fn idle_cleanup_retries_routes_and_metric_independently() {
+        let (mut egress, ledger) = egress();
+        egress.acquire(endpoint(15)).unwrap();
+        egress.suppress_metric(15, 100);
+        assert!(!egress.has_pending_cleanup());
+        ledger.borrow_mut().fail_delete = true;
+        ledger.borrow_mut().fail_restore = true;
+        assert!(egress.release().is_err());
+        assert!(egress.has_pending_cleanup());
+        ledger.borrow_mut().fail_restore = false;
+        assert!(egress.retry_cleanup().is_err());
+        assert_eq!(ledger.borrow().released, vec![15]);
+        ledger.borrow_mut().fail_delete = false;
+        egress.retry_cleanup().unwrap();
+        assert!(ledger.borrow().routes.is_empty());
+        assert!(!egress.has_pending_cleanup());
+    }
+
+    #[test]
+    fn failed_metric_migration_cannot_overwrite_the_previous_original() {
+        let (mut egress, ledger) = egress();
+        egress.suppress_metric(15, 100);
+        ledger.borrow_mut().fail_restore = true;
+        egress.suppress_metric(16, 100);
+        assert!(egress.has_pending_cleanup());
+        assert_eq!(ledger.borrow().metrics.len(), 1);
+        ledger.borrow_mut().fail_restore = false;
+        egress.suppress_metric(16, 100);
+        assert_eq!(ledger.borrow().metrics[1].ifindex, 16);
+        assert!(!egress.has_pending_cleanup());
+        egress.release().unwrap();
+        assert_eq!(ledger.borrow().released, vec![15, 16]);
+    }
+
+    #[test]
+    fn reacquired_routes_and_metric_are_not_cleaned_up() {
+        let (mut egress, ledger) = egress();
+        egress.acquire(endpoint(15)).unwrap();
+        egress.suppress_metric(15, 100);
+        ledger.borrow_mut().fail_delete = true;
+        ledger.borrow_mut().fail_restore = true;
+        assert!(egress.release().is_err());
+        egress.acquire(endpoint(15)).unwrap();
+        egress.suppress_metric(15, 100);
+        assert!(!egress.has_pending_cleanup());
+        ledger.borrow_mut().fail_delete = false;
+        ledger.borrow_mut().fail_restore = false;
+        egress.retry_cleanup().unwrap();
+        assert_eq!(ledger.borrow().routes.len(), 2);
+        assert!(ledger.borrow().released.is_empty());
     }
 }

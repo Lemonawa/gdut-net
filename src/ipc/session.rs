@@ -92,7 +92,11 @@ mod win {
 
         /// 发送命令（不等回显）。
         pub async fn send(&mut self, c: Command) -> Result<()> {
-            let frame = encode_frame(&ClientMsg::Cmd { c });
+            self.send_message(ClientMsg::Cmd { c }).await
+        }
+
+        pub(crate) async fn send_message(&mut self, message: ClientMsg) -> Result<()> {
+            let frame = encode_frame(&message);
             self.pipe
                 .write_all(&frame)
                 .await

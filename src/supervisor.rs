@@ -139,6 +139,8 @@ pub enum Event {
     WatchdogStepped(WatchdogStep),
     /// 2s 无线采样结果。
     WirelessSampled(WirelessSample),
+    /// No space for this sample's effects. Retry with fresh facts on the next tick.
+    WirelessSampleSkipped,
     AssociateFinished(Result<(), String>),
     PortalFinished(PortalAttempt),
     WlanProbeFinished(ProbeVerdict),
@@ -367,6 +369,7 @@ impl Supervisor {
                 Event::WirelessSampled(sample) => {
                     self.handle_wireless_sampled(sample, now, wall, &mut effects)
                 }
+                Event::WirelessSampleSkipped => self.wireless_sample_in_flight = false,
                 Event::AssociateFinished(res) => self.handle_associate_finished(res, now),
                 Event::PortalFinished(attempt) => self.handle_portal_finished(attempt, now, wall),
                 Event::WlanProbeFinished(verdict) => self.handle_probe_finished(verdict, wall),

@@ -3,13 +3,19 @@
         !/^\/login(?:\/|;|$)/.test(location.pathname)) return null;
 
     const form = document.getElementById('loginform');
-    if (!form) return null;
+    if (!form || form.method !== 'post') return null;
+    let action;
+    try { action = new URL(form.action); } catch { return null; }
+    if (action.origin !== location.origin ||
+        !/^\/login\/verify(?:;jsessionid=[^/;]+)?$/.test(action.pathname)) return null;
 
     const account = form.querySelector('input[name="account"]');
     const password = form.querySelector('input[type="password"][name="password"]');
     const code = form.querySelector('input[name="code"]');
     const submit = form.querySelector('button[type="submit"]');
     if (!account || !password || !code || !submit) return null;
+    if ([account, password, code, submit].some(control => control.form !== form) ||
+        submit.hasAttribute('formaction') || submit.hasAttribute('formmethod')) return null;
 
     const visible = node => Boolean(node && getComputedStyle(node).display !== 'none');
     const captcha = form.querySelector('#randomDiv');

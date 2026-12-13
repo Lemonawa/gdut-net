@@ -24,7 +24,7 @@ fn run_install(args: &SetupArgs) -> Result<()> {
         bail!("Silent install requires --keep-password (no interactive input available)");
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    // 空学号被 install_core 忽略（仅非空覆盖）；配置里没有学号则报错——迁移语义。
+    // 空学号被 prepare_install 忽略（仅非空覆盖）；配置里没有学号则报错——迁移语义。
     work::spawn_install(tx, String::new(), None);
     let mut ok = false;
     while let Ok(ev) = rx.recv() {

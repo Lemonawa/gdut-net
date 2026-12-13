@@ -27,6 +27,36 @@ fn state_msg_roundtrip() {
 }
 
 #[test]
+fn notifications_accept_legacy_messages_and_round_trip_receipts() {
+    let legacy = br#"{"t":"notify","title":"test","body":"message"}"#;
+    assert!(matches!(
+        serde_json::from_slice::<ServerMsg>(legacy).unwrap(),
+        ServerMsg::Notify { id: 0, .. }
+    ));
+    let notification = ServerMsg::Notify {
+        id: 42,
+        title: "test".into(),
+        body: "message".into(),
+    };
+    assert_eq!(
+        serde_json::from_slice::<ServerMsg>(&encode_frame(&notification)).unwrap(),
+        notification
+    );
+    for msg in [
+        ClientMsg::SubscribeNotifications,
+        ClientMsg::NotifyAck {
+            id: 42,
+            delivered: true,
+        },
+    ] {
+        assert_eq!(
+            serde_json::from_slice::<ClientMsg>(&encode_frame(&msg)).unwrap(),
+            msg
+        );
+    }
+}
+
+#[test]
 fn split_partial_frames() {
     let a = encode_frame(&ClientMsg::Cmd { c: Command::Redial });
     let b = encode_frame(&ClientMsg::Cmd { c: Command::Redial });

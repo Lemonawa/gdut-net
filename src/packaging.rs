@@ -6,6 +6,29 @@ use anyhow::{bail, Context, Result};
 
 use crate::payload::{pack, validate_name, Entry};
 
+/// Check the application inventory independently of the container hashes.
+/// The running setup supplies its own copy, never via a payload entry.
+pub fn validate_install_payload(entries: &[Entry]) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for entry in entries {
+        validate_name(&entry.name)?;
+        let name = entry.name.to_ascii_lowercase();
+        if name.ends_with(['.', ' ']) || name == "gdut-net-setup.exe" || !names.insert(name) {
+            bail!("Invalid or conflicting install target: {:?}", entry.name);
+        }
+    }
+    for shortcut in crate::shell_shortcuts::SHORTCUTS {
+        if shortcut.target != "gdut-net-setup.exe"
+            && !entries
+                .iter()
+                .any(|e| e.name == shortcut.target && !e.data.is_empty())
+        {
+            bail!("Payload is missing or has an empty {}", shortcut.target);
+        }
+    }
+    Ok(())
+}
+
 /// 读目录下所有常规文件（不递归），按名称排序保证产物可复现。
 pub fn collect_dir(dir: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
@@ -56,6 +79,7 @@ pub fn pack_into_file(
         entries.push(Entry { name, data });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    validate_install_payload(&entries)?;
     let bytes = pack(&setup_bytes, &entries)?;
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;

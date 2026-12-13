@@ -1,6 +1,6 @@
 [package]
 name = "gdut-net"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 license = "WTFPL"
 
@@ -35,6 +35,7 @@ sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+tempfile = "3"
 rpassword = "7.3"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 winit = { version = "0.30", default-features = false }

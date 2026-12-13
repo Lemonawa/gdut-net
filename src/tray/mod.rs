@@ -30,7 +30,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{CreateEventW, INFINITE};
 
 use crate::ipc::commands;
-use crate::ipc::protocol::{Command, NetMode, StateSnapshot};
+use crate::ipc::protocol::{ClientMsg, Command, NetMode, StateSnapshot};
 use crate::ipc::session::Session;
 use crate::status::Light;
 use crate::win32::{reg, wide};
@@ -516,7 +516,13 @@ fn ipc_loop(snapshot: SharedSnapshot) {
         .expect("Failed to create tray IPC runtime");
 
     loop {
-        let mut client = match rt.block_on(Session::connect()) {
+        let mut client = match rt.block_on(async {
+            let mut client = Session::connect().await?;
+            client
+                .send_message(ClientMsg::SubscribeNotifications)
+                .await?;
+            Ok::<_, anyhow::Error>(client)
+        }) {
             Ok(c) => c,
             Err(e) => {
                 log::debug!("Tray failed to connect to service (retrying): {e:#}");
@@ -532,9 +538,20 @@ fn ipc_loop(snapshot: SharedSnapshot) {
                         *guard = Some(state);
                     }
                 }
-                Ok(crate::ipc::protocol::ServerMsg::Notify { title, body }) => {
-                    if let Err(e) = crate::notify::toast(&title, &body) {
+                Ok(crate::ipc::protocol::ServerMsg::Notify { id, title, body }) => {
+                    let result = crate::notify::toast(&title, &body);
+                    if let Err(e) = &result {
                         log::warn!("Failed to show service toast: {e:#}");
+                    }
+                    if id != 0
+                        && rt
+                            .block_on(client.send_message(ClientMsg::NotifyAck {
+                                id,
+                                delivered: result.is_ok(),
+                            }))
+                            .is_err()
+                    {
+                        break;
                     }
                 }
                 Err(e) => {

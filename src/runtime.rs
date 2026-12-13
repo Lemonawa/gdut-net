@@ -20,10 +20,43 @@
 //! `snap_tx.send` 发布（I2）。停止握手：Stop 反应 → Hangup 内联（不可取消）
 //! → worker 收 `Shutdown`（teardown 效果不可取消）→ 等 worker 退出。
 //!
-//! 仅 Windows 编译，以 `cargo check --target x86_64-pc-windows-msvc` 验证。
+//! 无线批次调度可在 Linux 测试，Win32 装配由 Windows target 检查。
+
+use crate::supervisor::{Effect, Event, Lane, Reaction, Supervisor, WirelessSample};
+use tokio::sync::mpsc;
+
+enum LaneMsg {
+    Batch(Vec<Effect>),
+    #[cfg(windows)]
+    Shutdown(Vec<Effect>),
+}
+
+/// Reserve one slot for the entire decision before the supervisor marks work
+/// in flight. A busy worker must neither stall wired polling nor split a login.
+fn dispatch_sample(
+    core: &mut Supervisor,
+    tx: &mpsc::Sender<LaneMsg>,
+    sample: WirelessSample,
+) -> Reaction {
+    let permit = match tx.try_reserve() {
+        Ok(permit) => permit,
+        Err(mpsc::error::TrySendError::Full(_)) => return core.on(Event::WirelessSampleSkipped),
+        Err(mpsc::error::TrySendError::Closed(_)) => return core.on(Event::WirelessDied),
+    };
+    let mut reaction = core.on(Event::WirelessSampled(sample));
+    let batch: Vec<_> = reaction
+        .effects
+        .extract_if(.., |e| e.lane() == Lane::Wireless)
+        .collect();
+    if !batch.is_empty() {
+        permit.send(LaneMsg::Batch(batch));
+    }
+    reaction
+}
 
 #[cfg(windows)]
 mod win {
+    use super::{dispatch_sample, LaneMsg};
     use std::collections::VecDeque;
     use std::net::Ipv4Addr;
     use std::path::PathBuf;
@@ -38,6 +71,7 @@ mod win {
     use crate::backoff::AUTH_FAIL_DELAY;
     use crate::config::Config;
     use crate::heartbeat::session;
+    use crate::ipc::notifications::{self, Notice};
     use crate::ipc::protocol::{Command, HeartbeatStatus, StateSnapshot};
     use crate::ipc::server;
     use crate::probe;
@@ -217,13 +251,6 @@ mod win {
         }
     }
 
-    /// 无线 lane 消息：效果串行执行；`Shutdown` 携带 Stop 反应的 teardown
-    /// 效果（不可取消），执行完 worker 退出。
-    enum LaneMsg {
-        Effect(Effect),
-        Shutdown(Vec<Effect>),
-    }
-
     /// 无线接管执行体（ADR-0005）：串行执行 Supervisor 的无线车道效果。
     /// 决策正确性由 `Supervisor` 纯逻辑测试背书；本 worker 只做采信执行。
     struct WirelessWorker {
@@ -269,9 +296,27 @@ mod win {
         }
 
         async fn run(mut self, mut lane_rx: mpsc::Receiver<LaneMsg>) {
-            while let Some(msg) = lane_rx.recv().await {
+            let mut retry = tokio::time::interval(Duration::from_secs(2));
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let msg = tokio::select! {
+                    msg = lane_rx.recv() => match msg { Some(msg) => msg, None => break },
+                    _ = retry.tick(), if self.egress.has_pending_cleanup() => {
+                        if let Err(e) = self.egress.retry_cleanup() {
+                            log::warn!("Wireless Egress cleanup will retry: {e:#}");
+                        }
+                        continue;
+                    }
+                };
                 match msg {
-                    LaneMsg::Effect(effect) => self.run_effect(effect, true).await,
+                    LaneMsg::Batch(effects) => {
+                        for effect in effects {
+                            if self.stop.is_cancelled() {
+                                break;
+                            }
+                            self.run_effect(effect, true).await;
+                        }
+                    }
                     LaneMsg::Shutdown(effects) => {
                         for effect in effects {
                             self.run_effect(effect, false).await;
@@ -425,7 +470,8 @@ mod win {
         cfg: Config,
         cfg_path: PathBuf,
         snap_tx: watch::Sender<StateSnapshot>,
-        notify_tx: broadcast::Sender<(String, String)>,
+        notify_tx: broadcast::Sender<Notice>,
+        receipts: tokio::task::JoinSet<Event>,
         lane_tx: Option<mpsc::Sender<LaneMsg>>,
         shutdown_effects: Vec<Effect>,
         stopping: bool,
@@ -499,8 +545,13 @@ mod win {
                 }
                 Effect::Notify { key, title, body } => {
                     // 服务跑在 Session 0，无法直接弹 WinRT Toast；通过 IPC 交给用户会话托盘弹出。
-                    let delivered = self.notify_tx.send((title, body)).is_ok();
-                    Some(Event::NotifyResult { key, delivered })
+                    let tx = self.notify_tx.clone();
+                    self.receipts.spawn(async move {
+                        let delivered =
+                            notifications::deliver(tx, title, body, Duration::from_secs(5)).await;
+                        Event::NotifyResult { key, delivered }
+                    });
+                    None
                 }
                 other => {
                     debug_assert!(false, "wireless effect on Main lane: {other:?}");
@@ -514,7 +565,12 @@ mod win {
         /// 转发 worker；快照只在核心判定变化时经唯一发布点推送。
         async fn drain(&mut self, queue: &mut VecDeque<Event>) {
             while let Some(event) = queue.pop_front() {
-                let reaction = self.core.on(event);
+                let reaction = match (event, &self.lane_tx) {
+                    (Event::WirelessSampled(sample), Some(tx)) => {
+                        dispatch_sample(&mut self.core, tx, sample)
+                    }
+                    (event, _) => self.core.on(event),
+                };
                 self.wake_at = reaction.wake_at;
                 // 快照唯一发布点（I2）。
                 if let Some(snapshot) = reaction.snapshot {
@@ -531,9 +587,10 @@ mod win {
                             if self.stopping {
                                 self.shutdown_effects.push(effect);
                             } else if let Some(lane_tx) = &self.lane_tx {
-                                // 使用 try_send 避免无线 worker 卡死时反压阻塞主服务循环。
-                                if let Err(e) = lane_tx.try_send(LaneMsg::Effect(effect)) {
-                                    log::warn!("Wireless lane unable to accept effect: {e}");
+                                // Only the initial cleanup is outside sample batches.
+                                debug_assert!(matches!(effect, Effect::CleanupStaleRoutes));
+                                if lane_tx.send(LaneMsg::Batch(vec![effect])).await.is_err() {
+                                    queue.push_back(Event::WirelessDied);
                                 }
                             }
                         }
@@ -669,6 +726,7 @@ mod win {
             cfg_path,
             snap_tx,
             notify_tx,
+            receipts: tokio::task::JoinSet::new(),
             lane_tx,
             shutdown_effects: Vec::new(),
             stopping: false,
@@ -710,6 +768,10 @@ mod win {
                         queue.clear();
                         queue.push_back(Event::Stop);
                     }
+                },
+                Some(result) = shell.receipts.join_next(), if !shell.receipts.is_empty() => match result {
+                    Ok(event) => queue.push_back(event),
+                    Err(e) => log::warn!("Notification delivery task failed: {e}"),
                 },
                 changed = hb_rx.changed(), if hb_alive => match changed {
                     Ok(()) => queue.push_back(Event::Heartbeat(hb_rx.borrow_and_update().clone())),
@@ -764,3 +826,65 @@ mod win {
 
 #[cfg(windows)]
 pub use win::start_all;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::ipc::protocol::{NetMode, WPhase};
+    use crate::supervisor::{Clock, WlanSample};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    #[derive(Clone, Default)]
+    struct TestClock(Arc<AtomicU64>);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn wall_secs(&self) -> u64 {
+            self.now_ms() / 1000
+        }
+    }
+
+    #[test]
+    fn full_lane_defers_the_entire_auth_decision_until_the_next_sample() {
+        let mut cfg = Config::default();
+        cfg.wireless.mode = NetMode::WiredPlusStandby;
+        let clock = TestClock::default();
+        let mut core = Supervisor::new(cfg, clock.clone());
+        let (tx, mut rx) = mpsc::channel(1);
+        core.on(Event::Started);
+        dispatch_sample(&mut core, &tx, WirelessSample::default());
+        let sample = WirelessSample {
+            associated: true,
+            wlan: Some(WlanSample {
+                ipv4: [10, 0, 0, 2].into(),
+                gateway: Some([10, 0, 0, 1].into()),
+                ifindex: 15,
+            }),
+        };
+        clock.0.store(2000, Ordering::Relaxed);
+        core.on(Event::Wake);
+        dispatch_sample(&mut core, &tx, sample);
+        assert_eq!(core.snapshot().wireless.phase, WPhase::Joining);
+        assert!(
+            matches!(rx.try_recv(), Ok(LaneMsg::Batch(e)) if matches!(e.as_slice(), [Effect::Associate(_)]))
+        );
+        clock.0.store(4000, Ordering::Relaxed);
+        assert!(core
+            .on(Event::Wake)
+            .effects
+            .contains(&Effect::SampleWireless));
+        dispatch_sample(&mut core, &tx, sample);
+        assert_eq!(core.snapshot().wireless.phase, WPhase::Authing);
+        assert!(
+            matches!(rx.try_recv(), Ok(LaneMsg::Batch(e)) if matches!(e.as_slice(), [
+                Effect::AcquireWirelessEgress(_), Effect::Settle(_),
+                Effect::PortalAuth { .. }, Effect::SuppressMetric { .. }
+            ]))
+        );
+    }
+}

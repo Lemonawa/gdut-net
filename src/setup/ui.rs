@@ -443,7 +443,7 @@ impl SetupApp {
                         // 回滚实情：只陈述真的发生过的事，不替回滚打包票。
                         match self.rollback.clone() {
                             Some(work::RollbackOutcome::Restored) => {
-                                ui.label("已恢复安装前的服务注册；若程序文件已被覆盖，请重新运行安装程序修复。");
+                                ui.label("程序文件、配置和服务已恢复到安装前的状态。");
                             }
                             Some(work::RollbackOutcome::RestoredUnknown) => {
                                 ui.colored_label(
@@ -527,7 +527,7 @@ impl SetupApp {
                     }
                     InstallState::Unknown => {
                         ui.label(
-                            "无法读取服务状态（服务管理器不可达或查询失败）。修复安装会重新解包文件并注册服务。",
+                            "暂时无法读取服务状态。修复安装时会重新检查，确认可以回滚后再继续。",
                         );
                     }
                 }

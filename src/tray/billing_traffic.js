@@ -57,10 +57,11 @@
         let loaded = first.rows.length;
         for (let page = 2; loaded < first.count && page <= maxPages; page++) {
             const next = await loadPage(page);
-            if (next.rows.length === 0) break;
+            if (next.count !== first.count || next.rows.length === 0) return null;
             addRows(next.rows);
             loaded += next.rows.length;
         }
+        if (loaded !== first.count) return null;
         return { start_date, end_date, total_mb, upload_mb, download_mb };
     } catch {
         return null;

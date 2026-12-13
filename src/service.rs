@@ -31,6 +31,7 @@ mod win {
     use super::SERVICE_NAME;
     use crate::config::Config;
     use crate::eventlog;
+    use crate::install_files::InstallFiles;
 
     const RESET_PERIOD_SECS: u64 = 86400;
     /// uninstall 轮询 Stopped 的总时限。
@@ -210,13 +211,31 @@ mod win {
         Ok(())
     }
 
-    /// 安装核心：显式接收 exe 路径与凭据；不打印、不提示（CLI 外壳与 setup 共用）。
-    pub fn install_core(req: InstallRequest) -> Result<InstallOutcome> {
-        let mut cfg = if req.cfg_path.exists() {
+    pub(crate) struct PreparedInstall {
+        pub(crate) files: InstallFiles,
+        cfg: Config,
+        cfg_path: PathBuf,
+        service_exe: PathBuf,
+        tray_exe: PathBuf,
+        password: String,
+        previous_account: Option<crate::config::Account>,
+        credentials_written: bool,
+    }
+
+    /// 在停止旧服务前完成配置校验、DPAPI 和所有待写文件的准备。
+    pub(crate) fn prepare_install(
+        req: InstallRequest,
+        prev: &PrevService,
+    ) -> Result<PreparedInstall> {
+        if matches!(prev, PrevService::Unknown) {
+            bail!("Cannot read the existing service state for rollback");
+        }
+        let mut cfg = if req.cfg_path.try_exists()? {
             Config::load(&req.cfg_path)?
         } else {
             Config::default()
         };
+        let previous_account = cfg.account.clone();
         let password = match &req.credential {
             Credential::Plain(p) => {
                 if p.is_empty() {
@@ -250,47 +269,109 @@ mod win {
             Credential::Plain(_) => cfg.account.password_blob = crate::crypto::protect(&password)?,
             Credential::KeepExisting => {}
         }
-        cfg.save(&req.cfg_path)?;
-
-        // pbk 目录先建好，RAS 条目与日志目录都依赖它。
-        let pbk_path = PathBuf::from(&cfg.dial.pbk_path);
-        if let Some(parent) = pbk_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        crate::ras::ensure_entry(&cfg.dial.pbk_path, &cfg.dial.entry_name)?;
-        crate::ras::set_credentials(
-            &cfg.dial.pbk_path,
-            &cfg.dial.entry_name,
-            &cfg.account.student_id,
-            &password,
-        )?;
-
-        let service_refreshed = create_service(&req.cfg_path, &req.service_exe)
-            .context("Failed to create/update service")?;
-        if let Err(e) = set_recovery_actions() {
-            log::warn!("Failed to set service recovery actions (ignored): {e:#}");
-        }
-        if let Err(e) = eventlog::register_source() {
-            log::warn!("Failed to register event source (ignored): {e:#}");
-        }
-        crate::tray::register_autostart(&req.tray_exe)?;
-        Ok(InstallOutcome {
+        cfg.validate()?;
+        let previous_account = (!previous_account.password_blob.is_empty()
+            && (previous_account.student_id != cfg.account.student_id
+                || previous_account.password_blob != cfg.account.password_blob))
+            .then_some(previous_account);
+        let mut files = InstallFiles::default();
+        files
+            .stage(&req.cfg_path, toml::to_string_pretty(&cfg)?.as_bytes())
+            .context("Failed to stage configuration")?;
+        Ok(PreparedInstall {
+            files,
+            cfg,
             cfg_path: req.cfg_path,
-            service_refreshed,
+            service_exe: req.service_exe,
+            tray_exe: req.tray_exe,
+            password,
+            previous_account,
+            credentials_written: false,
         })
     }
 
-    /// 安装核心；失败立即按 `prev` 回滚服务注册，把回滚实情一并回报（CLI 与 setup 共用）。
+    impl PreparedInstall {
+        pub(crate) fn register(&mut self) -> Result<InstallOutcome> {
+            let cfg = &self.cfg;
+            if let Some(parent) = Path::new(&cfg.dial.pbk_path).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::ras::ensure_entry(&cfg.dial.pbk_path, &cfg.dial.entry_name)?;
+            crate::ras::set_credentials(
+                &cfg.dial.pbk_path,
+                &cfg.dial.entry_name,
+                &cfg.account.student_id,
+                &self.password,
+            )?;
+            self.credentials_written = true;
+
+            let service_refreshed = create_service(&self.cfg_path, &self.service_exe)
+                .context("Failed to create/update service")?;
+            if let Err(e) = set_recovery_actions() {
+                log::warn!("Failed to set service recovery actions (ignored): {e:#}");
+            }
+            if let Err(e) = eventlog::register_source() {
+                log::warn!("Failed to register event source (ignored): {e:#}");
+            }
+            crate::tray::register_autostart(&self.tray_exe)?;
+            Ok(InstallOutcome {
+                cfg_path: self.cfg_path.clone(),
+                service_refreshed,
+            })
+        }
+
+        /// 旧程序和配置恢复后才能重启旧服务。保留所有失败详情，便于手动恢复。
+        pub(crate) fn rollback(mut self, prev: &PrevService) -> RollbackOutcome {
+            let mut failures = Vec::new();
+            if let Err(e) = self.files.rollback() {
+                failures.push(format!("{e:#}"));
+            }
+            if let Some(account) = self.previous_account.filter(|_| self.credentials_written) {
+                let dial = &self.cfg.dial;
+                if let Err(e) =
+                    crate::crypto::unprotect(&account.password_blob).and_then(|password| {
+                        crate::ras::set_credentials(
+                            &dial.pbk_path,
+                            &dial.entry_name,
+                            &account.student_id,
+                            &password,
+                        )
+                    })
+                {
+                    failures.push(format!("Failed to restore RAS credentials: {e:#}"));
+                }
+            }
+            let outcome = restore_service(prev, failures.is_empty());
+            if failures.is_empty() {
+                return outcome;
+            }
+            if let RollbackOutcome::Failed(e) = outcome {
+                failures.push(e);
+            }
+            RollbackOutcome::Failed(failures.join("; "))
+        }
+    }
+
+    pub fn install_core(req: InstallRequest) -> Result<InstallOutcome> {
+        install_with_rollback(req, &capture_prev_service()).map_err(|failure| failure.error)
+    }
+
     pub fn install_with_rollback(
         req: InstallRequest,
         prev: &PrevService,
     ) -> Result<InstallOutcome, InstallFailure> {
-        match install_core(req) {
-            Ok(outcome) => Ok(outcome),
+        let mut prepared = prepare_install(req, prev).map_err(|error| InstallFailure {
+            error,
+            rollback: RollbackOutcome::NotNeeded,
+        })?;
+        match prepared.files.publish().and_then(|()| prepared.register()) {
+            Ok(outcome) => {
+                prepared.files.commit();
+                Ok(outcome)
+            }
             Err(error) => {
                 log::error!("Install failed (rolling back): {error:#}");
-                let rollback = rollback_install(prev);
+                let rollback = prepared.rollback(prev);
                 Err(InstallFailure { error, rollback })
             }
         }
@@ -311,15 +392,13 @@ mod win {
         ) {
             Ok(service) => match service.query_config() {
                 Ok(cfg) => {
-                    let was_running = service
-                        .query_status()
-                        .map(|s| {
-                            matches!(
-                                s.current_state,
-                                ServiceState::Running | ServiceState::StartPending
-                            )
-                        })
-                        .unwrap_or(false);
+                    let Ok(status) = service.query_status() else {
+                        return PrevService::Unknown;
+                    };
+                    let was_running = matches!(
+                        status.current_state,
+                        ServiceState::Running | ServiceState::StartPending
+                    );
                     PrevService::Known {
                         command: cfg.executable_path,
                         start_type: cfg.start_type,
@@ -340,6 +419,10 @@ mod win {
     /// Restore the exact previous service command/start type and running state,
     /// or delete a newly created service.
     pub fn rollback_install(prev: &PrevService) -> RollbackOutcome {
+        restore_service(prev, true)
+    }
+
+    fn restore_service(prev: &PrevService, restart: bool) -> RollbackOutcome {
         match prev {
             PrevService::Unknown => {
                 log::warn!(
@@ -370,7 +453,7 @@ mod win {
                 was_running,
             } => {
                 match restore_previous_service(command, *start_type).and_then(|()| {
-                    if *was_running {
+                    if *was_running && restart {
                         start_service()
                     } else {
                         Ok(())
@@ -593,10 +676,22 @@ mod win {
                 ServiceAccess::START | ServiceAccess::QUERY_STATUS,
             )
             .context("gdut-net service is not installed")?;
-        if svc.query_status()?.current_state != ServiceState::Running {
-            svc.start(&Vec::<OsString>::new())?;
+        match svc.query_status()?.current_state {
+            ServiceState::Running => return Ok(()),
+            ServiceState::StartPending => {}
+            _ => svc.start(&Vec::<OsString>::new())?,
         }
-        Ok(())
+        // StartService returns before service_main loads the configuration.
+        let deadline = Instant::now() + Duration::from_secs(16);
+        loop {
+            let status = svc.query_status()?;
+            match status.current_state {
+                ServiceState::Running => return Ok(()),
+                ServiceState::Stopped => bail!("Service startup failed: {:?}", status.exit_code),
+                _ if Instant::now() >= deadline => bail!("Service startup timed out"),
+                _ => sleep(Duration::from_millis(250)),
+            }
+        }
     }
 
     /// purge 防护：配置路径父目录可能被 --config 指到任意位置（极端：盘根），
@@ -925,8 +1020,33 @@ mod win {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(crate::paths::DATA_DIR))
     }
+
+    #[cfg(test)]
+    #[test]
+    fn incompatible_config_fails_before_publishing_or_touching_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg: Config = toml::from_str(&Config::sample()).unwrap();
+        cfg.heartbeat.enabled = true;
+        cfg.heartbeat.interval_secs = 4;
+        cfg.save(&cfg_path).unwrap();
+        let original = std::fs::read(&cfg_path).unwrap();
+        let req = InstallRequest {
+            cfg_path: cfg_path.clone(),
+            student_id: None,
+            credential: Credential::KeepExisting,
+            service_exe: dir.path().join("gdut-net.exe"),
+            tray_exe: dir.path().join("gdut-net.exe"),
+        };
+        let error = prepare_install(req, &PrevService::None).err().unwrap();
+        assert!(error.to_string().contains("heartbeat.interval_secs"));
+        assert_eq!(std::fs::read(cfg_path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }
 
+#[cfg(windows)]
+pub(crate) use win::prepare_install;
 #[cfg(windows)]
 pub use win::{
     capture_prev_service, delete_service, existing_account, home_mode_standby, install,

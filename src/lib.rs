@@ -10,6 +10,8 @@ pub mod fonts;
 pub mod heartbeat;
 pub mod home_mode;
 pub mod http;
+#[cfg(any(windows, test))]
+mod install_files;
 pub mod ipc;
 pub mod logging;
 #[cfg(windows)]
@@ -19,7 +21,7 @@ pub mod paths;
 pub mod payload;
 pub mod probe;
 pub mod ras;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod runtime;
 #[cfg(windows)]
 pub mod service;
