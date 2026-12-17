@@ -181,10 +181,6 @@ fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
     };
     let preflight = service::prepare_install(request, &prev).and_then(|mut prepared| {
         stage_payload(&mut prepared.files, &dir)?;
-        step(&tx, STEP_STOP_SERVICE, "停止旧服务");
-        service::stop_service(Duration::from_secs(16))?;
-        kill_tray();
-        step_done(&tx, STEP_STOP_SERVICE, "停止旧服务");
         Ok(prepared)
     });
     let mut prepared = match preflight {
@@ -202,16 +198,21 @@ fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
     };
 
     let result: Result<()> = (|| {
+        step(&tx, STEP_STOP_SERVICE, "停止旧服务");
+        service::stop_service(Duration::from_secs(16))?;
+        kill_tray();
+        step_done(&tx, STEP_STOP_SERVICE, "停止旧服务");
+
         step(&tx, STEP_UNPACK, "安装文件");
         prepared.files.publish()?;
         step_done(&tx, STEP_UNPACK, "安装文件");
 
         step(&tx, STEP_INSTALL_CORE, "注册拨号和服务");
-        prepared.register()?;
+        prepared.register(false)?;
         step_done(&tx, STEP_INSTALL_CORE, "注册拨号和服务");
 
         step(&tx, STEP_SHELL_INTEGRATION, "创建开始菜单快捷方式");
-        crate::shell::install_shell_integration(&dir, env!("CARGO_PKG_VERSION"))?;
+        prepared.install_shell(&dir, env!("CARGO_PKG_VERSION"))?;
         step_done(&tx, STEP_SHELL_INTEGRATION, "创建开始菜单快捷方式");
 
         step(&tx, STEP_START_SERVICE, "启动服务");
@@ -221,6 +222,9 @@ fn run_install(tx: Sender<Ev>, student_id: String, password: Option<String>) {
                 return Err(error.context(format!("Failed to stop new service: {stop:#}")));
             }
             return Err(error);
+        }
+        if let Err(e) = service::set_recovery_actions() {
+            log::warn!("Failed to set service recovery actions (ignored): {e:#}");
         }
         step_done(&tx, STEP_START_SERVICE, "启动服务");
         Ok(())

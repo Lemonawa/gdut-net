@@ -39,33 +39,43 @@ $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
 
 $out = New-Object 'System.Collections.Generic.List[string]'
 $inside = $false
+$beginCount = 0
+$endCount = 0
+$orderOk = $true
 $changed = 0
 foreach ($line in ($text -split "`r?`n")) {
     $isBegin = $line -match '^\s*#\s*CAMPUS-DNS-BEGIN'
     $isEnd = $line -match '^\s*#\s*CAMPUS-DNS-END'
-    if ($isEnd) { $inside = $false }
-    if ($inside -and -not $isBegin -and -not $isEnd) {
+    if ($isBegin) {
+        if ($inside) { $orderOk = $false }
+        $beginCount++
+        $inside = $true
+    } elseif ($isEnd) {
+        if (-not $inside) { $orderOk = $false }
+        $endCount++
+        $inside = $false
+    } elseif ($inside) {
         $body = $line.TrimStart()
         if ($Mode -eq 'off' -and $body -ne '' -and -not $body.StartsWith('#')) {
             $line = '#OFF#' + $line
             $changed++
         } elseif ($Mode -eq 'on' -and $body.StartsWith('#OFF#')) {
-            $line = $line.Replace('#OFF#', '')
+            $line = $line -replace '^(\s*)#OFF#', '$1'
             $changed++
         }
     }
-    if ($isBegin) { $inside = $true }
     $out.Add($line)
+}
+
+if ($beginCount -eq 0 -or $beginCount -ne $endCount -or -not $orderOk -or $inside) {
+    Write-Error 'ABORT: invalid or missing CAMPUS-DNS markers, Merge.yaml untouched'
+    exit 1
 }
 
 $newText = ($out -join $nl)
 if ($newText -eq $text) { exit 0 }   # already in the requested state
-if ($newText -notmatch '(?m)^\s*#\s*CAMPUS-DNS-BEGIN' -or $newText -notmatch '(?m)^\s*#\s*CAMPUS-DNS-END') {
-    Write-Error 'ABORT: CAMPUS-DNS markers lost, Merge.yaml untouched'
-    exit 1
-}
 if ($hasBom) { $newText = [string][char]0xFEFF + $newText }
 $tmp = "$Path.tmp-toggle"
 [IO.File]::WriteAllText($tmp, $newText, (New-Object Text.UTF8Encoding $false))
-Move-Item -Force $tmp $Path
+Move-Item -Force -LiteralPath $tmp -Destination $Path
 exit 0

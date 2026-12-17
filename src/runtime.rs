@@ -40,7 +40,10 @@ fn dispatch_sample(
 ) -> Reaction {
     let permit = match tx.try_reserve() {
         Ok(permit) => permit,
-        Err(mpsc::error::TrySendError::Full(_)) => return core.on(Event::WirelessSampleSkipped),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            log::warn!("Wireless lane full; deferring sample to next tick");
+            return core.on(Event::WirelessSampleSkipped);
+        }
         Err(mpsc::error::TrySendError::Closed(_)) => return core.on(Event::WirelessDied),
     };
     let mut reaction = core.on(Event::WirelessSampled(sample));
@@ -75,6 +78,7 @@ mod win {
     use crate::ipc::protocol::{Command, HeartbeatStatus, StateSnapshot};
     use crate::ipc::server;
     use crate::probe;
+    use crate::ras;
     use crate::supervisor::{
         Clock, Effect, Event, Lane, PortalAttempt, Supervisor, SystemClock, WatchdogStep,
         WirelessSample, WlanSample,
@@ -84,7 +88,6 @@ mod win {
     use crate::wireless::portal;
     use crate::wireless::routes::{self, RouteGuard};
     use crate::wireless::wlan;
-    use crate::{crypto, ras};
 
     /// 心跳装配失败后的重试间隔。
     const HEARTBEAT_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -601,22 +604,28 @@ mod win {
     }
 
     /// 服务主体：建 runtime → 装配 → 循环直到 stop → hangup 收尾。
-    pub fn start_all(cfg: Config, cfg_path: PathBuf, stop: CancellationToken) -> Result<()> {
+    pub fn start_all(
+        cfg: Config,
+        cfg_path: PathBuf,
+        pass: String,
+        stop: CancellationToken,
+    ) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .context("Failed to create tokio runtime")?;
-        let result = runtime.block_on(run(cfg, cfg_path, stop));
+        let result = runtime.block_on(run(cfg, cfg_path, pass, stop));
         // blocking 任务已由 hb_stop 保证退出；兜底防万一（如 recv 卡死在驱动层）。
         runtime.shutdown_timeout(Duration::from_secs(10));
         result
     }
 
-    async fn run(cfg: Config, cfg_path: PathBuf, stop: CancellationToken) -> Result<()> {
-        // 密码运行时解密一次；失败 bail（重输密码场景由 install 负责）。
-        let pass = crypto::unprotect(&cfg.account.password_blob)
-            .context("Failed to decrypt password_blob (re-run install to enter password)")?;
-
+    async fn run(
+        cfg: Config,
+        cfg_path: PathBuf,
+        pass: String,
+        stop: CancellationToken,
+    ) -> Result<()> {
         // 心跳先行装配（不阻塞拨号）：bind 失败只影响兼容模式，不上抛。
         // 装配循环重试：适配器/网络未就绪时每 60s 自愈；停止后由 runtime
         // shutdown_timeout 收走本任务。
@@ -801,17 +810,27 @@ mod win {
 
         // 停止握手：worker 的 teardown 效果不可取消；等 worker 退出。
         let shutdown_effects = std::mem::take(&mut shell.shutdown_effects);
-        if let Some(lane_tx) = &shell.lane_tx {
-            if lane_tx
-                .send(LaneMsg::Shutdown(shutdown_effects))
-                .await
-                .is_err()
+        let shutdown_deadline = tokio::time::Instant::now() + WORKER_EXIT_TIMEOUT;
+        if let Some(lane_tx) = shell.lane_tx.take() {
+            match tokio::time::timeout_at(
+                shutdown_deadline,
+                lane_tx.send(LaneMsg::Shutdown(shutdown_effects)),
+            )
+            .await
             {
-                log::warn!("Wireless lane closed before shutdown; relying on WirelessEgress drop");
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    log::warn!(
+                        "Wireless lane closed before shutdown; relying on WirelessEgress drop"
+                    );
+                }
+                Err(_) => {
+                    log::warn!("Wireless lane full during shutdown; skipping shutdown batch");
+                }
             }
         }
         if let Some(handle) = worker_handle.take() {
-            match tokio::time::timeout(WORKER_EXIT_TIMEOUT, handle).await {
+            match tokio::time::timeout_at(shutdown_deadline, handle).await {
                 Ok(Ok(())) => log::info!("Wireless worker task finished"),
                 Ok(Err(e)) if e.is_panic() => {
                     log::error!("Wireless worker PANICKED (wireless degraded): {e}")

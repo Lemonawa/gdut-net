@@ -36,6 +36,36 @@ fn existing_file(path: &Path) -> Result<bool> {
     }
 }
 
+fn restore_saved(previous: &Path, dest: &Path, staging: &tempfile::TempDir) -> std::io::Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() => {
+            let failed = staging.path().join("failed");
+            fs::rename(dest, &failed)?;
+            if let Err(e) = fs::rename(previous, dest) {
+                let _ = fs::rename(&failed, dest);
+                return Err(e);
+            }
+            Ok(())
+        }
+        _ => fs::rename(previous, dest),
+    }
+}
+
+fn remove_or_move(dest: &Path, staging: &tempfile::TempDir) -> std::io::Result<()> {
+    match fs::remove_file(dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(remove_err) => {
+            let failed = staging.path().join("failed");
+            if fs::rename(dest, &failed).is_ok() {
+                Ok(())
+            } else {
+                Err(remove_err)
+            }
+        }
+    }
+}
+
 impl InstallFiles {
     pub fn stage(&mut self, dest: &Path, bytes: &[u8]) -> Result<()> {
         existing_file(dest)?;
@@ -82,8 +112,8 @@ impl InstallFiles {
         for file in self.0.iter_mut().rev() {
             let previous = file.staging.path().join("previous");
             let result = match file.original.take() {
-                Some(Original::Saved) => fs::rename(&previous, &file.dest),
-                Some(Original::Absent) => fs::remove_file(&file.dest),
+                Some(Original::Saved) => restore_saved(&previous, &file.dest, &file.staging),
+                Some(Original::Absent) => remove_or_move(&file.dest, &file.staging),
                 None => continue,
             };
             if let Err(e) = result {
@@ -181,5 +211,34 @@ mod tests {
             );
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn rollback_moves_existing_file_aside_before_restoring_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("gdut-net.exe");
+        fs::write(&exe, b"old").unwrap();
+        let mut files = InstallFiles::default();
+        files.stage(&exe, b"new").unwrap();
+        files.publish().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        let failed = files.0[0].staging.path().join("failed");
+        files.rollback().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert_eq!(fs::read(&failed).unwrap(), b"new");
+        drop(files);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rollback_ignores_already_absent_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let added = dir.path().join("added.bat");
+        let mut files = InstallFiles::default();
+        files.stage(&added, b"new").unwrap();
+        files.publish().unwrap();
+        fs::remove_file(&added).unwrap();
+        files.rollback().unwrap();
+        assert!(!added.exists());
     }
 }

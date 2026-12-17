@@ -49,6 +49,43 @@ pub fn install_shell_integration(install_dir: &Path, version: &str) -> Result<()
     write_uninstall_key(install_dir, version)
 }
 
+/// 安装前 shell 集成快照：用于安装失败时恢复开始菜单快捷方式与卸载注册表项。
+pub struct ShellBackup {
+    previous: Option<(PathBuf, String)>,
+}
+
+pub fn capture_shell_backup() -> ShellBackup {
+    let previous = match (
+        read_uninstall_string("InstallLocation"),
+        read_uninstall_string("DisplayVersion"),
+    ) {
+        (Some(loc), Some(ver)) if !loc.is_empty() && !ver.is_empty() => {
+            Some((PathBuf::from(loc), ver))
+        }
+        _ => None,
+    };
+    ShellBackup { previous }
+}
+
+impl ShellBackup {
+    pub fn restore(&self) -> Result<()> {
+        match &self.previous {
+            Some((dir, ver)) => install_shell_integration(dir, ver),
+            None => remove_shell_integration_checked(),
+        }
+    }
+}
+
+fn remove_shell_integration_checked() -> Result<()> {
+    let dir = start_menu_dir()?;
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => log::info!("Removed Start Menu folder {}", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!("Failed to remove {}: {e}", dir.display()),
+    }
+    delete_uninstall_key()
+}
+
 /// 移除开始菜单目录与卸载键；失败仅告警（卸载链不因 shell 集成卡住）。
 pub fn remove_shell_integration() {
     if let Ok(dir) = start_menu_dir() {

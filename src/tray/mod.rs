@@ -218,17 +218,41 @@ fn register_aumid() {
     }
 }
 
+const AUTOSTART_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE_NAME: &str = "gdut-net-tray";
+
+/// 读取当前托盘自启注册表值（回滚用）。
+pub fn read_autostart() -> Result<Option<String>> {
+    reg::get_string(HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME)
+}
+
+/// 恢复托盘自启注册表值；None 表示原本不存在，删除之。
+pub fn restore_autostart(previous: Option<&str>) -> Result<()> {
+    match previous {
+        Some(value) => reg::set_string(
+            HKEY_CURRENT_USER,
+            AUTOSTART_RUN_KEY,
+            Some(AUTOSTART_VALUE_NAME),
+            value,
+        ),
+        None => unregister_autostart(),
+    }
+}
+
 /// 注册托盘自启（HKCU Run）：值指向显式传入的托盘 exe（setup 场景 current_exe 是 setup 自己）。
 pub fn register_autostart(tray_exe: &std::path::Path) -> Result<()> {
-    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     let value = format!("\"{}\" tray", tray_exe.display());
-    reg::set_string(HKEY_CURRENT_USER, RUN_KEY, Some("gdut-net-tray"), &value)
+    reg::set_string(
+        HKEY_CURRENT_USER,
+        AUTOSTART_RUN_KEY,
+        Some(AUTOSTART_VALUE_NAME),
+        &value,
+    )
 }
 
 pub fn unregister_autostart() -> Result<()> {
-    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    let subkey_w = wide(RUN_KEY);
-    let name_w = wide("gdut-net-tray");
+    let subkey_w = wide(AUTOSTART_RUN_KEY);
+    let name_w = wide(AUTOSTART_VALUE_NAME);
     let mut hkey = HKEY::default();
     let ret = unsafe {
         RegOpenKeyExW(

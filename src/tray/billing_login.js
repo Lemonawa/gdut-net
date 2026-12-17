@@ -7,7 +7,9 @@
     let action;
     try { action = new URL(form.action); } catch { return null; }
     if (action.origin !== location.origin ||
-        !/^\/login\/verify(?:;jsessionid=[^/;]+)?$/.test(action.pathname)) return null;
+        !/^\/login\/verify(?:;jsessionid=[^/;]+)?$/.test(action.pathname) ||
+        typeof window.check !== 'function' ||
+        !window.jQuery?.(form).data('validator')) return null;
 
     const account = form.querySelector('input[name="account"]');
     const password = form.querySelector('input[type="password"][name="password"]');
@@ -20,6 +22,8 @@
     const visible = node => Boolean(node && getComputedStyle(node).display !== 'none');
     const captcha = form.querySelector('#randomDiv');
     const requiresCode = visible(captcha) || code.required;
+    const otherChallenge = form.querySelector('#cpatchaDiv');
+    if (visible(otherChallenge) && otherChallenge.childElementCount) return null;
 
     if (credentials) {
         if (requiresCode && !credentials.code) return false;
@@ -37,6 +41,9 @@
     const width = image.naturalWidth;
     const height = image.naturalHeight;
     if (!width || !height || width > 512 || height > 128) return null;
+    let imageUrl;
+    try { imageUrl = new URL(image.src, location.href); } catch { return null; }
+    if (imageUrl.origin !== location.origin) return null;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;

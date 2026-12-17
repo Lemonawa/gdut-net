@@ -129,13 +129,12 @@ impl RouteGuard {
                 return;
             }
         };
-        if self.saved_metric.is_none() {
-            self.saved_metric = Some((ifindex, row.Metric, row.UseAutomaticMetric != 0));
-        }
+        let orig = (ifindex, row.Metric, row.UseAutomaticMetric != 0);
         if let Err(e) = write_interface_metric(row, target, false) {
             log::warn!("RouteGuard suppress metric if{ifindex} -> {target} failed: {e:#}");
             return;
         }
+        self.saved_metric.get_or_insert(orig);
         self.applied_ifindex = Some(ifindex);
     }
 
@@ -188,7 +187,12 @@ pub fn cleanup_stale(dests: &[Ipv4Addr]) {
         return;
     }
     let n = unsafe { (*table).NumEntries } as usize;
-    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), n) };
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            n,
+        )
+    };
     for row in rows {
         if row.Protocol != MIB_IPPROTO_NETMGMT || row.DestinationPrefix.PrefixLength != 32 {
             continue;

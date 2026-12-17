@@ -69,7 +69,7 @@ mod win {
         if sa.lpSockaddr.is_null() || sa.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 {
             return None;
         }
-        let sa_in = unsafe { &*(sa.lpSockaddr as *const SOCKADDR_IN) };
+        let sa_in = unsafe { std::ptr::read_unaligned(sa.lpSockaddr.cast::<SOCKADDR_IN>()) };
         (sa_in.sin_family == AF_INET).then(|| sa_in.sin_addr.into())
     }
 

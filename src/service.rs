@@ -219,7 +219,14 @@ mod win {
         tray_exe: PathBuf,
         password: String,
         previous_account: Option<crate::config::Account>,
+        pbk_existed: bool,
+        prev_pbk: Option<Vec<u8>>,
+        entry_written: bool,
         credentials_written: bool,
+        prev_autostart: Option<String>,
+        autostart_written: bool,
+        shell_backup: Option<crate::shell::ShellBackup>,
+        shell_written: bool,
     }
 
     /// 在停止旧服务前完成配置校验、DPAPI 和所有待写文件的准备。
@@ -274,6 +281,20 @@ mod win {
             && (previous_account.student_id != cfg.account.student_id
                 || previous_account.password_blob != cfg.account.password_blob))
             .then_some(previous_account);
+        let pbk_path = Path::new(&cfg.dial.pbk_path);
+        let pbk_existed = pbk_path
+            .try_exists()
+            .with_context(|| format!("Failed to inspect {}", pbk_path.display()))?;
+        let prev_pbk = if pbk_existed {
+            Some(
+                std::fs::read(pbk_path)
+                    .with_context(|| format!("Failed to read {}", pbk_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let prev_autostart = crate::tray::read_autostart()
+            .context("Failed to read existing tray autostart for rollback")?;
         let mut files = InstallFiles::default();
         files
             .stage(&req.cfg_path, toml::to_string_pretty(&cfg)?.as_bytes())
@@ -286,17 +307,25 @@ mod win {
             tray_exe: req.tray_exe,
             password,
             previous_account,
+            pbk_existed,
+            prev_pbk,
+            entry_written: false,
             credentials_written: false,
+            prev_autostart,
+            autostart_written: false,
+            shell_backup: None,
+            shell_written: false,
         })
     }
 
     impl PreparedInstall {
-        pub(crate) fn register(&mut self) -> Result<InstallOutcome> {
+        pub(crate) fn register(&mut self, arm_recovery: bool) -> Result<InstallOutcome> {
             let cfg = &self.cfg;
             if let Some(parent) = Path::new(&cfg.dial.pbk_path).parent() {
                 std::fs::create_dir_all(parent)?;
             }
             crate::ras::ensure_entry(&cfg.dial.pbk_path, &cfg.dial.entry_name)?;
+            self.entry_written = true;
             crate::ras::set_credentials(
                 &cfg.dial.pbk_path,
                 &cfg.dial.entry_name,
@@ -307,17 +336,30 @@ mod win {
 
             let service_refreshed = create_service(&self.cfg_path, &self.service_exe)
                 .context("Failed to create/update service")?;
-            if let Err(e) = set_recovery_actions() {
-                log::warn!("Failed to set service recovery actions (ignored): {e:#}");
+            if arm_recovery {
+                if let Err(e) = set_recovery_actions() {
+                    log::warn!("Failed to set service recovery actions (ignored): {e:#}");
+                }
+            } else if service_refreshed {
+                if let Err(e) = clear_recovery_actions() {
+                    log::warn!("Failed to pause service recovery actions (ignored): {e:#}");
+                }
             }
             if let Err(e) = eventlog::register_source() {
                 log::warn!("Failed to register event source (ignored): {e:#}");
             }
             crate::tray::register_autostart(&self.tray_exe)?;
+            self.autostart_written = true;
             Ok(InstallOutcome {
                 cfg_path: self.cfg_path.clone(),
                 service_refreshed,
             })
+        }
+
+        pub(crate) fn install_shell(&mut self, dir: &Path, version: &str) -> Result<()> {
+            self.shell_backup = Some(crate::shell::capture_shell_backup());
+            self.shell_written = true;
+            crate::shell::install_shell_integration(dir, version)
         }
 
         /// 旧程序和配置恢复后才能重启旧服务。保留所有失败详情，便于手动恢复。
@@ -326,19 +368,54 @@ mod win {
             if let Err(e) = self.files.rollback() {
                 failures.push(format!("{e:#}"));
             }
-            if let Some(account) = self.previous_account.filter(|_| self.credentials_written) {
+            if self.credentials_written {
                 let dial = &self.cfg.dial;
-                if let Err(e) =
-                    crate::crypto::unprotect(&account.password_blob).and_then(|password| {
-                        crate::ras::set_credentials(
-                            &dial.pbk_path,
-                            &dial.entry_name,
-                            &account.student_id,
-                            &password,
-                        )
-                    })
-                {
-                    failures.push(format!("Failed to restore RAS credentials: {e:#}"));
+                if let Some(account) = &self.previous_account {
+                    if let Err(e) =
+                        crate::crypto::unprotect(&account.password_blob).and_then(|password| {
+                            crate::ras::set_credentials(
+                                &dial.pbk_path,
+                                &dial.entry_name,
+                                &account.student_id,
+                                &password,
+                            )
+                        })
+                    {
+                        failures.push(format!("Failed to restore RAS credentials: {e:#}"));
+                    }
+                } else if !self.pbk_existed {
+                    if let Err(e) = crate::ras::clear_credentials(&dial.pbk_path, &dial.entry_name)
+                    {
+                        failures.push(format!("Failed to clear RAS credentials: {e:#}"));
+                    }
+                }
+            }
+            if self.entry_written {
+                let pbk_path = Path::new(&self.cfg.dial.pbk_path);
+                if let Some(bytes) = &self.prev_pbk {
+                    if let Err(e) = std::fs::write(pbk_path, bytes) {
+                        failures.push(format!("Failed to restore {}: {e}", pbk_path.display()));
+                    }
+                } else if !self.pbk_existed {
+                    match std::fs::remove_file(pbk_path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            failures.push(format!("Failed to remove {}: {e}", pbk_path.display()));
+                        }
+                    }
+                }
+            }
+            if self.autostart_written {
+                if let Err(e) = crate::tray::restore_autostart(self.prev_autostart.as_deref()) {
+                    failures.push(format!("Failed to restore tray autostart: {e:#}"));
+                }
+            }
+            if self.shell_written {
+                if let Some(backup) = &self.shell_backup {
+                    if let Err(e) = backup.restore() {
+                        failures.push(format!("Failed to restore shell integration: {e:#}"));
+                    }
                 }
             }
             let outcome = restore_service(prev, failures.is_empty());
@@ -364,7 +441,11 @@ mod win {
             error,
             rollback: RollbackOutcome::NotNeeded,
         })?;
-        match prepared.files.publish().and_then(|()| prepared.register()) {
+        match prepared
+            .files
+            .publish()
+            .and_then(|()| prepared.register(true))
+        {
             Ok(outcome) => {
                 prepared.files.commit();
                 Ok(outcome)
@@ -454,10 +535,16 @@ mod win {
             } => {
                 match restore_previous_service(command, *start_type).and_then(|()| {
                     if *was_running && restart {
-                        start_service()
-                    } else {
-                        Ok(())
+                        start_service()?;
                     }
+                    if restart {
+                        if let Err(e) = set_recovery_actions() {
+                            log::warn!(
+                                "Failed to re-arm service recovery actions (ignored): {e:#}"
+                            );
+                        }
+                    }
+                    Ok(())
                 }) {
                     Ok(()) => RollbackOutcome::Restored,
                     Err(e) => RollbackOutcome::Failed(format!(
@@ -676,13 +763,24 @@ mod win {
                 ServiceAccess::START | ServiceAccess::QUERY_STATUS,
             )
             .context("gdut-net service is not installed")?;
-        match svc.query_status()?.current_state {
-            ServiceState::Running => return Ok(()),
-            ServiceState::StartPending => {}
-            _ => svc.start(&Vec::<OsString>::new())?,
+        let deadline = Instant::now() + Duration::from_secs(16);
+        loop {
+            match svc.query_status()?.current_state {
+                ServiceState::Running => return Ok(()),
+                ServiceState::StartPending => break,
+                ServiceState::StopPending => {
+                    if Instant::now() >= deadline {
+                        bail!("Service did not finish stopping before start");
+                    }
+                    sleep(Duration::from_millis(250));
+                }
+                _ => {
+                    svc.start(&Vec::<OsString>::new())?;
+                    break;
+                }
+            }
         }
         // StartService returns before service_main loads the configuration.
-        let deadline = Instant::now() + Duration::from_secs(16);
         loop {
             let status = svc.query_status()?;
             match status.current_state {
@@ -780,6 +878,17 @@ mod win {
             }
         };
         std::mem::forget(log_guard);
+        let pass = match crate::crypto::unprotect(&cfg.account.password_blob) {
+            Ok(p) => p,
+            Err(e) => {
+                let ctx = anyhow::anyhow!(e)
+                    .context("Failed to decrypt password_blob (re-run install to enter password)");
+                eprintln!("gdut-net: {ctx:#}");
+                log::error!("{ctx:#}");
+                report_stopped(&status_handle, 1);
+                return Err(ctx);
+            }
+        };
         log::info!(
             "gdut-net service started (config: {}, log dir: {})",
             cfg_path.display(),
@@ -793,7 +902,7 @@ mod win {
             0,
         ))?;
 
-        let result = crate::runtime::start_all(cfg, cfg_path, token);
+        let result = crate::runtime::start_all(cfg, cfg_path, pass, token);
 
         report_stopped(&status_handle, if result.is_ok() { 0 } else { 1 });
         result
@@ -957,7 +1066,7 @@ mod win {
 
     /// 3 段失败恢复：Restart 5s/30s/60s，失败计数 24h 后清零。
     /// windows-service 0.8 已封装 ChangeServiceConfig2W（update_failure_actions）。
-    fn set_recovery_actions() -> Result<()> {
+    pub(crate) fn set_recovery_actions() -> Result<()> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .context("Failed to connect to service manager")?;
         // Windows requires SERVICE_START alongside SERVICE_CHANGE_CONFIG for SC_ACTION_RESTART.
@@ -993,6 +1102,26 @@ mod win {
         service
             .set_failure_actions_on_non_crash_failures(true)
             .context("Failed to enable failure actions on non-crash failures")?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_recovery_actions() -> Result<()> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .context("Failed to connect to service manager")?;
+        let service = manager
+            .open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG)
+            .context("Failed to open service for CHANGE_CONFIG")?;
+        service
+            .update_failure_actions(ServiceFailureActions {
+                reset_period: ServiceFailureResetPeriod::Never,
+                reboot_msg: None,
+                command: None,
+                actions: Some(Vec::new()),
+            })
+            .context("Failed to clear service failure actions")?;
+        service
+            .set_failure_actions_on_non_crash_failures(false)
+            .context("Failed to disable failure actions on non-crash failures")?;
         Ok(())
     }
 
@@ -1046,8 +1175,6 @@ mod win {
 }
 
 #[cfg(windows)]
-pub(crate) use win::prepare_install;
-#[cfg(windows)]
 pub use win::{
     capture_prev_service, delete_service, existing_account, home_mode_standby, install,
     install_core, install_state, install_with_rollback, rollback_install, rollback_line_en,
@@ -1056,6 +1183,8 @@ pub use win::{
     RollbackOutcome, Step, UninstallReport, STEP_UNINSTALL_AUTOSTART, STEP_UNINSTALL_ENTROPY,
     STEP_UNINSTALL_EVENT_SOURCE, STEP_UNINSTALL_SERVICE,
 };
+#[cfg(windows)]
+pub(crate) use win::{prepare_install, set_recovery_actions};
 
 #[cfg(windows)]
 pub const SERVICE_NAME: &str = "gdut-net";

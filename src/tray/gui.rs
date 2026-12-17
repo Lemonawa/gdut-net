@@ -331,18 +331,31 @@ struct Gui {
     last_word: Option<String>,
 }
 
+impl Gui {
+    fn handle_close_request(&mut self, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return false;
+        }
+        self.visible.store(false, Ordering::Release);
+        self.billing.release_browser();
+        if let Some(tx) = &self.traffic_active {
+            let _ = tx.send(false);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        true
+    }
+}
+
 impl eframe::App for Gui {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // 关窗 = 隐藏：取消关闭、释放 WebView2、切回后台刷新节拍，并停止周期重绘。
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.visible.store(false, Ordering::Release);
-            self.billing.release_browser();
-            if let Some(tx) = &self.traffic_active {
-                let _ = tx.send(false);
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if self.handle_close_request(&ctx) {
             return;
         }
         if !self.visible.load(Ordering::Acquire) {

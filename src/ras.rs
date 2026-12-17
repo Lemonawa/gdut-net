@@ -38,17 +38,18 @@ mod tests {
 #[cfg(windows)]
 mod win {
     use std::mem::size_of;
+    use std::path::Path;
     use std::thread::sleep;
     use std::time::Duration;
 
     use anyhow::{anyhow, Result};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
     use windows::Win32::NetworkManagement::Rras::{
         self, ET_Optional, RASCM_Password, RASCM_UserName, RASCS_Disconnected,
         RASEO_RemoteDefaultGateway, RASET_Broadband, RASFP_Ppp, RASNP_Ip, RASNP_Ipv6, RasDialW,
-        RasEnumConnectionsW, RasGetConnectStatusW, RasGetErrorStringW, RasHangUpW,
-        RasSetCredentialsW, RasSetEntryPropertiesW, HRASCONN, RASCONNSTATUSW, RASCONNW,
+        RasEnumConnectionsW, RasGetConnectStatusW, RasGetEntryPropertiesW, RasGetErrorStringW,
+        RasHangUpW, RasSetCredentialsW, RasSetEntryPropertiesW, HRASCONN, RASCONNSTATUSW, RASCONNW,
         RASCREDENTIALSW, RASDIALPARAMSW, RASENTRYW,
     };
 
@@ -119,20 +120,43 @@ mod win {
 
         let pbk_buf = wide_nul(pbk);
         let name_buf = wide_nul(name);
-        let ret = unsafe {
-            RasSetEntryPropertiesW(
-                as_pw(&pbk_buf),
-                as_pw(&name_buf),
-                &entry,
-                entry.dwSize,
-                None,
-                0,
-            )
-        };
-        if ret != 0 {
-            return Err(ras_err("RasSetEntryPropertiesW", ret));
+        let pbk_ptr = as_pw(&pbk_buf);
+        let name_ptr = as_pw(&name_buf);
+        let ret =
+            unsafe { RasSetEntryPropertiesW(pbk_ptr, name_ptr, &entry, entry.dwSize, None, 0) };
+        if ret == 0 {
+            return Ok(());
         }
-        Ok(())
+        // An update can keep a usable entry. A failed first install has none.
+        if ret == Rras::ERROR_FEATURE_DEPRECATED && Path::new(pbk).is_file() {
+            let mut existing = RASENTRYW {
+                dwSize: entry.dwSize,
+                ..RASENTRYW::default()
+            };
+            let mut size = existing.dwSize;
+            let read = unsafe {
+                RasGetEntryPropertiesW(
+                    pbk_ptr,
+                    name_ptr,
+                    Some(&mut existing),
+                    &mut size,
+                    None,
+                    None,
+                )
+            };
+            if read == 0
+                && existing.dwType == entry.dwType
+                && existing.dwEncryptionType == entry.dwEncryptionType
+                && (existing.dwfOptions & entry.dwfOptions) == entry.dwfOptions
+                && (existing.dwfNetProtocols & entry.dwfNetProtocols) == entry.dwfNetProtocols
+            {
+                log::warn!(
+                    "RasSetEntryPropertiesW returned 816; keeping existing IPv4/IPv6 PPPoE entry"
+                );
+                return Ok(());
+            }
+        }
+        Err(ras_err("RasSetEntryPropertiesW", ret))
     }
 
     /// 写入条目凭据（用户名 + 密码，存入凭据管理器）。
@@ -152,6 +176,26 @@ mod win {
             return Err(ras_err("RasSetCredentialsW", ret));
         }
         Ok(())
+    }
+
+    /// 清除条目凭据（回滚全新安装写入的凭据；条目不存在视为成功）。
+    pub fn clear_credentials(pbk: &str, name: &str) -> Result<()> {
+        let cred = RASCREDENTIALSW {
+            dwSize: size_of::<RASCREDENTIALSW>() as u32,
+            dwMask: RASCM_UserName | RASCM_Password,
+            ..RASCREDENTIALSW::default()
+        };
+
+        let pbk = wide_nul(pbk);
+        let name_buf = wide_nul(name);
+        let ret = unsafe { RasSetCredentialsW(as_pw(&pbk), as_pw(&name_buf), &cred, true) };
+        if ret == 0
+            || ret == Rras::ERROR_CANNOT_FIND_PHONEBOOK_ENTRY
+            || ret == ERROR_FILE_NOT_FOUND.0
+        {
+            return Ok(());
+        }
+        Err(ras_err("RasSetCredentialsW(clear)", ret))
     }
 
     /// 同步拨号（回调 None）：成功返回会话句柄；691 归类 Auth。
@@ -397,6 +441,6 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    dial, ensure_entry, error_string, restart_rasman, set_credentials, ConnState, RasError,
-    RasSession,
+    clear_credentials, dial, ensure_entry, error_string, restart_rasman, set_credentials,
+    ConnState, RasError, RasSession,
 };

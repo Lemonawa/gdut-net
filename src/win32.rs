@@ -12,10 +12,10 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub mod reg {
     use anyhow::{bail, Result};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, KEY_WRITE, REG_DWORD,
+        REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     };
 
     use super::wide;
@@ -89,5 +89,53 @@ pub mod reg {
     /// 写一个 REG_DWORD。
     pub fn set_dword(root: HKEY, subkey: &str, name: &str, value: u32) -> Result<()> {
         set_value(root, subkey, Some(name), REG_DWORD, &value.to_le_bytes())
+    }
+
+    /// 读一个 REG_SZ；键或值不存在返回 Ok(None)。
+    pub fn get_string(root: HKEY, subkey: &str, name: &str) -> Result<Option<String>> {
+        let subkey_w = wide(subkey);
+        let name_w = wide(name);
+        let mut size = 0u32;
+        let ret = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(name_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if ret == ERROR_FILE_NOT_FOUND || ret == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if ret != ERROR_SUCCESS {
+            bail!("RegGetValueW({subkey}\\{name}) failed: {}", ret.0);
+        }
+        if size == 0 {
+            return Ok(Some(String::new()));
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let ret = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(name_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if ret == ERROR_FILE_NOT_FOUND || ret == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if ret != ERROR_SUCCESS {
+            bail!("RegGetValueW({subkey}\\{name}) failed: {}", ret.0);
+        }
+        let len = (size as usize / 2).min(buf.len());
+        let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+        Ok(Some(String::from_utf16_lossy(&buf[..end])))
     }
 }

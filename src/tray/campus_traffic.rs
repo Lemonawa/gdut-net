@@ -13,8 +13,9 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 // Same series and five-minute step as https://nic.gdut.edu.cn/js/netChart.js.
@@ -295,7 +296,8 @@ impl HttpClient {
                 WINHTTP_FLAG_SECURE,
             )
         })?;
-        let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        let disabled =
+            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
         let headers: Vec<u16> = "Content-Type: application/json\r\n"
             .encode_utf16()
             .collect();
@@ -331,9 +333,14 @@ impl HttpClient {
             "Campus traffic endpoint returned HTTP {status}"
         );
 
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut response = Vec::new();
         let mut chunk = [0_u8; 4096];
         loop {
+            ensure!(
+                Instant::now() < deadline,
+                "Campus traffic response timed out"
+            );
             let mut read = 0;
             unsafe {
                 WinHttpReadData(

@@ -39,3 +39,4 @@ jobs:
         with:
           name: gdut-net-setup
           path: gdut-net-setup.exe
+          if-no-files-found: error

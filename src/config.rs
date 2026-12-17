@@ -160,6 +160,10 @@ impl Default for WirelessCfg {
     }
 }
 
+fn has_control_or_space(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let raw = fs::read_to_string(path)
@@ -219,14 +223,17 @@ impl Config {
         if self.dial.probe_interval_secs < 5 {
             anyhow::bail!("dial.probe_interval_secs must be >= 5");
         }
-        if crate::probe::parse_http_probe_target(&self.dial.http_probe_url).is_none() {
+        if has_control_or_space(&self.dial.http_probe_url)
+            || crate::probe::parse_http_probe_target(&self.dial.http_probe_url).is_none()
+        {
             anyhow::bail!(
                 "dial.http_probe_url must be http:// + IPv4 literal (with optional port)"
             );
         }
         let w = &self.wireless;
         if w.enabled {
-            if crate::probe::parse_http_probe_target(&w.portal_url).is_none()
+            if has_control_or_space(&w.portal_url)
+                || crate::probe::parse_http_probe_target(&w.portal_url).is_none()
                 || w.portal_url.contains(['?', '#'])
                 || !w.portal_url.ends_with("/login")
             {

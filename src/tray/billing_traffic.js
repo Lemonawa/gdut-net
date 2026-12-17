@@ -35,6 +35,11 @@
         return Number.isFinite(value) && value >= 0 ? value : null;
     }
 
+    function requiredMb(value) {
+        if (value == null || value === '') return null;
+        return mb(value);
+    }
+
     function add(total, ...values) {
         if (total === null || values.some(value => value === null)) return null;
         return total + values.reduce((sum, value) => sum + value, 0);
@@ -45,7 +50,7 @@
     let download_mb = 0;
     function addRows(rows) {
         for (const row of rows) {
-            total_mb = add(total_mb, mb(row?.flow));
+            total_mb = add(total_mb, requiredMb(row?.flow));
             upload_mb = add(upload_mb, mb(row?.chinanetUpFlow), mb(row?.internetUpFlow));
             download_mb = add(download_mb, mb(row?.chinanetDownFlow), mb(row?.internetDownFlow));
         }

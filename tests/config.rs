@@ -98,3 +98,21 @@ fn portal_credentials_are_never_in_config_errors() {
     let err = Config::load(path.path()).unwrap_err();
     assert!(!format!("{err:#}").contains("SYNTHETIC"));
 }
+
+#[test]
+fn reject_whitespace_or_control_chars_in_probe_and_portal_urls() {
+    for bad in [
+        "http://10.0.3.2/login HTTP/1.1",
+        "http://10.0.3.2/login\r\nX-Injected: 1/login",
+    ] {
+        let mut cfg: Config = toml::from_str(&Config::sample()).unwrap();
+        cfg.dial.http_probe_url = bad.into();
+        let err = cfg.validate().unwrap_err();
+        assert!(!format!("{err:#}").contains("X-Injected"));
+
+        let mut cfg: Config = toml::from_str(&Config::sample()).unwrap();
+        cfg.wireless.portal_url = bad.into();
+        let err = cfg.validate().unwrap_err();
+        assert!(!format!("{err:#}").contains("X-Injected"));
+    }
+}

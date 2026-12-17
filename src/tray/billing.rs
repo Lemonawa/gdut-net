@@ -591,7 +591,7 @@ impl Browser {
 
     fn watch_pages(&self, pages: mpsc::Sender<Page>, active_id: Arc<AtomicU64>) -> Result<()> {
         let mut token = 0;
-        let nav_owner = Arc::new(Mutex::new(None::<(u64, u64)>));
+        let nav_owner = Arc::new(Mutex::new(None::<(u64, u64, bool)>));
         let start_owner = Arc::clone(&nav_owner);
         unsafe {
             self.view.add_NavigationStarting(
@@ -601,12 +601,11 @@ impl Browser {
                         args.Uri(&mut uri)?;
                         let allowed = portal_path(&take_pwstr(uri)).is_some();
                         args.SetCancel(!allowed)?;
-                        if allowed {
-                            let mut nav_id = 0_u64;
-                            if args.NavigationId(&mut nav_id).is_ok() {
-                                if let Ok(mut guard) = start_owner.lock() {
-                                    *guard = Some((nav_id, active_id.load(Ordering::Acquire)));
-                                }
+                        let mut nav_id = 0_u64;
+                        if args.NavigationId(&mut nav_id).is_ok() {
+                            if let Ok(mut guard) = start_owner.lock() {
+                                *guard =
+                                    Some((nav_id, active_id.load(Ordering::Acquire), !allowed));
                             }
                         }
                     }
@@ -628,10 +627,15 @@ impl Browser {
                     if let (Some(view), Some(args)) = (view, args) {
                         let mut nav_id = 0_u64;
                         args.NavigationId(&mut nav_id)?;
-                        let request_id = match nav_owner.lock().ok().and_then(|g| *g) {
-                            Some((expected_nav, req_id)) if expected_nav == nav_id => req_id,
-                            _ => return Ok(()),
-                        };
+                        let (request_id, canceled_by_us) =
+                            match nav_owner.lock().ok().and_then(|g| *g) {
+                                Some((expected_nav, req_id, canceled))
+                                    if expected_nav == nav_id =>
+                                {
+                                    (req_id, canceled)
+                                }
+                                _ => return Ok(()),
+                            };
                         let mut success = BOOL::default();
                         args.IsSuccess(&mut success)?;
                         if success.as_bool() {
@@ -641,7 +645,9 @@ impl Browser {
                         } else {
                             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             args.WebErrorStatus(&mut status)?;
-                            if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                            if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                                || canceled_by_us
+                            {
                                 log::debug!("Billing navigation failed: status={}", status.0);
                                 let _ = pages.send(Page::Failed(request_id));
                             }
